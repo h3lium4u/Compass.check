@@ -1,0 +1,14 @@
+{
+  "name": "@sap-live-spec/slicer",
+  "version": "1.0.0",
+  "description": "Zero-RAG, host-locked live SAP API Hub & Help Portal fetcher, TTL cache, and OpenAPI/EDMX/Help slicer.",
+  "type": "module",
+  "main": "./sapTools.js",
+  "exports": {
+    ".": "./sapTools.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,22 @@
+{
+  "name": "sap-live-spec-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SAP Official Live Spec Assistant (Zero-RAG, Host-Locked to api.sap.com & help.sap.com)",
+  "type": "module",
+  "scripts": {
+    "build": "npm --prefix client install && npm --prefix client run build",
+    "start": "node server/index.js",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "groq-sdk": "^1.6.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
