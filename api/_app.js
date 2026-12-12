@@ -13,10 +13,9 @@ import {
   assertOfficialSapUrl
 } from '../slicer/sapTools.js';
 
-dotenv.config({ path: fileURLToPath(new URL('./.env', import.meta.url)) });
+dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) });
 
 const app = express();
-const PORT = Number(process.env.PORT) || 4000;
 const TOOL_MODEL = process.env.GROQ_TOOL_MODEL || 'openai/gpt-oss-20b';
 const SYNTHESIS_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 const MAX_TOOL_ROUNDS = 3;
@@ -857,12 +856,5 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
-    console.log(`SAP Official Live Spec Server listening on http://localhost:${PORT}`);
-    console.log(`Tool model: ${TOOL_MODEL} | Synthesis model: ${SYNTHESIS_MODEL}`);
-    console.log(`Allowed hosts: ${Array.from(ALLOWED_SAP_HOSTS).join(', ')}`);
-  });
-}
-
+export { TOOL_MODEL, SYNTHESIS_MODEL };
 export default app;

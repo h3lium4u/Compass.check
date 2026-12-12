@@ -7,10 +7,10 @@
   "scripts": {
     "dev": "vite",
     "dev:client": "vite",
-    "dev:server": "node --watch server/index.js",
-    "start": "node server/index.js",
-    "build": "tsc -p client/tsconfig.app.json && vite build",
-    "lint": "oxlint client/src",
+    "dev:server": "node --watch dev-server.js",
+    "start": "node dev-server.js",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint src",
     "preview": "vite preview"
   },
   "dependencies": {
