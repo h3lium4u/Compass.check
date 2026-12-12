@@ -313,6 +313,13 @@ function scoreCatalogItem(item, rawQuery, tokens, serviceType) {
     return 0;
   }
 
+  // Prefer tighter canonical title matches (e.g. "Sales Order (A2X)" over "Sales Order Without Charge (A2X)")
+  const titleWords = title.split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
+  if (titleWords.length > 0 && matchedTokens > 0) {
+    score += Math.round((matchedTokens / titleWords.length) * 20);
+  }
+  if (/^api_/i.test(item.Name || '')) score += 4;
+
   // Slight preference for canonical S/4HANA / standard APIs over test/deprecated ones
   if (name.includes('test_tenant') || title.includes('test tenant')) score -= 40;
   if (/^(api_|ce_|op_api_)/i.test(item.Name || '')) score += 12;
@@ -335,73 +342,90 @@ export async function searchSapApis({ query, serviceType, limit = 5 } = {}, opti
   const cappedLimit = Math.min(Math.max(Number(limit) || 5, 1), 10);
   const selectFields = 'Name,Title,ShortText,ServiceCode,Version,OrdId,ServiceUrl';
 
-  // Fetch catalog pages + S/4HANA Cloud package artifacts in parallel (all cached for TTL)
-  const pageOffsets = [0, 1000, 2000, 3000];
-  const pageUrls = pageOffsets.map(
-    (skip) =>
-      `https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs?$top=1000&$skip=${skip}&$select=${selectFields}&$format=json`
-  );
+  // Fast-first tier: exact lookup + S/4HANA Cloud package + first 1,000 catalog entries in parallel
   const s4PackageUrl =
     "https://api.sap.com/odata/1.0/catalog.svc/ContentEntities.ContentPackages('SAPS4HANACloud')?$expand=Artifacts&$format=json";
+  const firstPageUrl = `https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs?$top=1000&$skip=0&$select=${selectFields}&$format=json`;
 
   const exactCandidate = cleanQuery.replace(/\s+/g, '_');
   const exactUrl = `https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs?$filter=Name%20eq%20'${encodeURIComponent(
     escapeODataString(exactCandidate)
   )}'&$select=${selectFields}&$format=json`;
 
-  const responses = await Promise.all([
-    fetchOfficialSap(exactUrl, { ...options, accept: 'application/json' }).catch(() => null),
-    fetchOfficialSap(s4PackageUrl, { ...options, accept: 'application/json' }).catch(() => null),
-    ...pageUrls.map((u) => fetchOfficialSap(u, { ...options, accept: 'application/json' }).catch(() => null))
-  ]);
-
   const seen = new Map();
   let cacheHits = 0;
   let totalScanned = 0;
+  let totalFetchedSources = 0;
 
-  for (const res of responses) {
-    if (!res || !res.ok) continue;
-    if (res.cacheHit) cacheHits += 1;
-    const parsed = safeJsonParse(res.text);
+  const ingestResponses = (responses) => {
+    for (const res of responses) {
+      if (!res || !res.ok) continue;
+      totalFetchedSources += 1;
+      if (res.cacheHit) cacheHits += 1;
+      const parsed = safeJsonParse(res.text);
 
-    // Handle APIContent.APIs array
-    if (Array.isArray(parsed?.d?.results)) {
-      const items = parsed.d.results;
-      totalScanned += items.length;
-      for (const item of items) {
-        if (item?.Name && !seen.has(item.Name)) {
-          seen.set(item.Name, item);
+      if (Array.isArray(parsed?.d?.results)) {
+        const items = parsed.d.results;
+        totalScanned += items.length;
+        for (const item of items) {
+          if (item?.Name && !seen.has(item.Name)) {
+            seen.set(item.Name, item);
+          }
+        }
+      }
+
+      if (Array.isArray(parsed?.d?.Artifacts?.results)) {
+        const arts = parsed.d.Artifacts.results;
+        totalScanned += arts.length;
+        for (const art of arts) {
+          if (art?.Type === 'API' && art?.Name && !seen.has(art.Name)) {
+            seen.set(art.Name, {
+              Name: art.Name,
+              Title: art.DisplayName || art.Name,
+              ShortText: art.Description || '',
+              ServiceCode: art.SubType || 'API',
+              Version: art.Version || '',
+              OrdId: null,
+              ServiceUrl: null
+            });
+          }
         }
       }
     }
+  };
 
-    // Handle ContentPackage expanded Artifacts array (normalize shape)
-    if (Array.isArray(parsed?.d?.Artifacts?.results)) {
-      const arts = parsed.d.Artifacts.results;
-      totalScanned += arts.length;
-      for (const art of arts) {
-        if (art?.Type === 'API' && art?.Name && !seen.has(art.Name)) {
-          seen.set(art.Name, {
-            Name: art.Name,
-            Title: art.DisplayName || art.Name,
-            ShortText: art.Description || '',
-            ServiceCode: art.SubType || 'API',
-            Version: art.Version || '',
-            OrdId: null,
-            ServiceUrl: null
-          });
-        }
-      }
-    }
-  }
+  const fastResponses = await Promise.all([
+    fetchOfficialSap(exactUrl, { ...options, accept: 'application/json' }).catch(() => null),
+    fetchOfficialSap(s4PackageUrl, { ...options, accept: 'application/json' }).catch(() => null),
+    fetchOfficialSap(firstPageUrl, { ...options, accept: 'application/json' }).catch(() => null)
+  ]);
+  ingestResponses(fastResponses);
 
   const tokens = tokenizeQuery(cleanQuery);
-  const scored = [];
-  for (const item of seen.values()) {
-    const score = scoreCatalogItem(item, cleanQuery, tokens, serviceType);
-    if (score > 0) {
-      scored.push({ item, score });
+  const scoreSeen = () => {
+    const out = [];
+    for (const item of seen.values()) {
+      const score = scoreCatalogItem(item, cleanQuery, tokens, serviceType);
+      if (score > 0) out.push({ item, score });
     }
+    return out;
+  };
+
+  let scored = scoreSeen();
+  const strongHits = scored.filter((x) => x.score >= 45).length;
+
+  // Fallback: only scan remaining catalog pages (1000..3000) in parallel if fast tier had too few hits
+  if (strongHits < cappedLimit) {
+    const extraOffsets = [1000, 2000, 3000];
+    const extraUrls = extraOffsets.map(
+      (skip) =>
+        `https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs?$top=1000&$skip=${skip}&$select=${selectFields}&$format=json`
+    );
+    const extraResponses = await Promise.all(
+      extraUrls.map((u) => fetchOfficialSap(u, { ...options, accept: 'application/json' }).catch(() => null))
+    );
+    ingestResponses(extraResponses);
+    scored = scoreSeen();
   }
 
   scored.sort((a, b) => b.score - a.score);
@@ -423,7 +447,7 @@ export async function searchSapApis({ query, serviceType, limit = 5 } = {}, opti
     serviceType: serviceType || null,
     totalCatalogScanned: totalScanned,
     resultCount: results.length,
-    cacheHit: cacheHits === responses.filter(Boolean).length && cacheHits > 0,
+    cacheHit: totalFetchedSources > 0 && cacheHits === totalFetchedSources,
     sourceUrl: 'https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs',
     results
   };
@@ -1430,15 +1454,93 @@ export async function sliceEdmxEntity({ url, entityName } = {}, options = {}) {
 // STEP 3d: SAP Help Portal Topic Reader & Section Slicer
 // ---------------------------------------------------------------------------
 
-function htmlToCleanMarkdown(html) {
+function decodeHtmlEntities(input) {
+  return String(input || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&hellip;/gi, '...');
+}
+
+function cleanPreCode(rawPreHtml) {
+  return decodeHtmlEntities(
+    String(rawPreHtml || '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+  )
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
+function stripFragment(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
+ * Resolves relative or root-relative SAP Help Portal links against a base /docs/... URL
+ * and strictly enforces the official SAP Host Lock.
+ */
+export function resolveHelpUrl(rawHref, baseUrl) {
+  const href = String(rawHref || '').trim();
+  if (!href || href.startsWith('#') || /^(?:mailto|javascript|tel):/i.test(href)) {
+    return null;
+  }
+
+  try {
+    let candidate = '';
+    let isSameDeliverable = false;
+
+    if (/^https?:\/\//i.test(href)) {
+      candidate = href;
+    } else if (href.startsWith('/')) {
+      candidate = `https://help.sap.com${href}`;
+    } else {
+      const baseParsed = new URL(baseUrl);
+      const docsMatch = baseParsed.pathname.match(/^\/docs\/([^/]+)\/([^/]+)(?:\/([^/]+))?/);
+      if (docsMatch && !href.includes('/')) {
+        const [, productUrl, deliverableUrl] = docsMatch;
+        const cleanTopic = href.split('#')[0].split('?')[0];
+        const nextUrl = new URL(`https://help.sap.com/docs/${productUrl}/${deliverableUrl}/${cleanTopic}`);
+        for (const qp of ['locale', 'state', 'version']) {
+          const val = baseParsed.searchParams.get(qp);
+          if (val) nextUrl.searchParams.set(qp, val);
+        }
+        candidate = nextUrl.toString();
+        isSameDeliverable = true;
+      } else {
+        candidate = new URL(href, baseUrl).toString();
+      }
+    }
+
+    const validated = assertOfficialSapUrl(stripFragment(candidate));
+    const validatedUrl = new URL(validated);
+    if (validatedUrl.hostname.toLowerCase() !== 'help.sap.com') {
+      return { url: validated, isSameDeliverable: false };
+    }
+    return { url: validated, isSameDeliverable };
+  } catch {
+    return null;
+  }
+}
+
+function htmlToCleanMarkdown(html, baseUrl = 'https://help.sap.com/') {
   let md = String(html || '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     .replace(/<nav[\s\S]*?<\/nav>/gi, '');
 
-  // Preserve pre/code blocks
+  // Preserve pre/code blocks with intact newlines
   md = md.replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, (_, code) => {
-    const cleaned = stripHtmlTags(code);
+    const cleaned = cleanPreCode(code);
     return `\n\`\`\`\n${cleaned}\n\`\`\`\n`;
   });
   md = md.replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, code) => `\`${stripHtmlTags(code)}\``);
@@ -1465,26 +1567,81 @@ function htmlToCleanMarkdown(html) {
   md = md.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_, item) => `\n- ${stripHtmlTags(item)}`);
   md = md.replace(/<(?:p|div|section|br)[^>]*>/gi, '\n');
 
-  // Links
+  // Links (resolved against baseUrl and host-locked)
   md = md.replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => {
     const label = stripHtmlTags(text);
-    return label ? `[${label}](${href})` : '';
+    if (!label) return '';
+    const resolved = resolveHelpUrl(href, baseUrl);
+    return resolved ? `[${label}](${resolved.url})` : label;
   });
 
   // Strip remaining tags & collapse excessive blank lines
-  md = md
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+  md = decodeHtmlEntities(md.replace(/<[^>]+>/g, ' '))
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
   return md;
+}
+
+function extractHelpArtifacts(htmlBody, baseUrl) {
+  const cleanSelf = stripFragment(baseUrl);
+
+  // 1. Code / HTTP payload blocks
+  const codeBlocks = [];
+  const preRegex = /<pre[^>]*>([\s\S]*?)<\/pre>/gi;
+  let preMatch;
+  while ((preMatch = preRegex.exec(htmlBody)) !== null && codeBlocks.length < 4) {
+    const text = cleanPreCode(preMatch[1]);
+    if (text.length >= 10) {
+      codeBlocks.push(text.slice(0, 750));
+    }
+  }
+
+  // 2. HTML Tables (e.g., Mandatory/Optional properties or Operations)
+  const tables = [];
+  const tblRegex = /<table[^>]*>([\s\S]*?)<\/table>/gi;
+  let tblMatch;
+  while ((tblMatch = tblRegex.exec(htmlBody)) !== null && tables.length < 3) {
+    const rows = [];
+    const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+    let trMatch;
+    while ((trMatch = trRegex.exec(tblMatch[1])) !== null && rows.length < 35) {
+      const cells = [];
+      const cellRegex = /<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi;
+      let cMatch;
+      while ((cMatch = cellRegex.exec(trMatch[1])) !== null) {
+        cells.push(stripHtmlTags(cMatch[1]).slice(0, 220));
+      }
+      if (cells.length > 0) rows.push(cells);
+    }
+    if (rows.length >= 2) {
+      tables.push({
+        headers: rows[0],
+        rows: rows.slice(1)
+      });
+    }
+  }
+
+  // 3. Resolved official child links
+  const childLinks = [];
+  const seenUrls = new Set([cleanSelf]);
+  const linkRegex = /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let linkMatch;
+  while ((linkMatch = linkRegex.exec(htmlBody)) !== null) {
+    const resolved = resolveHelpUrl(linkMatch[1], baseUrl);
+    if (!resolved || seenUrls.has(resolved.url)) continue;
+    const title = stripHtmlTags(linkMatch[2]);
+    if (!title) continue;
+    seenUrls.add(resolved.url);
+    childLinks.push({
+      title: title.slice(0, 120),
+      url: resolved.url,
+      isSameDeliverable: resolved.isSameDeliverable
+    });
+  }
+
+  return { codeBlocks, tables, childLinks };
 }
 
 function splitMarkdownSections(markdown) {
@@ -1517,25 +1674,100 @@ function splitMarkdownSections(markdown) {
   return sections;
 }
 
-/**
- * Reads and slices an official help.sap.com documentation page live.
- */
-export async function readSapHelpPage({ url, sectionQuery, maxChars = 2800 } = {}, options = {}) {
-  const canonicalUrl = assertOfficialSapUrl(url);
+const CODING_LINK_HINTS = [
+  'create',
+  'post',
+  'get',
+  'update',
+  'patch',
+  'header',
+  'item',
+  'entity',
+  'properties',
+  'mandatory',
+  'request',
+  'response',
+  'payload',
+  'example',
+  'auth',
+  'communication',
+  'csrf',
+  'etag'
+];
+
+function scoreHelpChildLink(link, queryTokens) {
+  const titleLower = (link.title || '').toLowerCase();
+  const titleTokens = tokenizeQuery(titleLower);
+  const urlLower = (link.url || '').toLowerCase();
+  let score = link.isSameDeliverable ? 20 : 5;
+  if (urlLower.includes('/docs/')) score += 10;
+  if (urlLower.includes('/viewer/product/')) score -= 15;
+
+  let matchedQueryTokens = 0;
+  for (const tok of queryTokens) {
+    if (titleLower.includes(tok)) {
+      score += 40;
+      matchedQueryTokens += 1;
+    }
+  }
+  if (titleTokens.length > 0 && matchedQueryTokens > 0) {
+    // Prefer tight exact title matches (e.g. "Create Sales Order" over "Create Sales Order Item")
+    score += Math.round((matchedQueryTokens / titleTokens.length) * 35);
+  }
+  for (const hint of CODING_LINK_HINTS) {
+    if (titleLower.includes(hint)) score += 3;
+  }
+  return score;
+}
+
+function selectRelevantSectionMarkdown(markdown, sectionQuery) {
+  const sections = splitMarkdownSections(markdown);
+  const outline = sections.map((s) => ({
+    heading: s.heading,
+    level: s.level,
+    chars: s.content.length
+  }));
+
+  let selectedMarkdown = markdown;
+  if (sectionQuery && sections.length > 0) {
+    const queryTokens = tokenizeQuery(sectionQuery);
+    const ranked = sections
+      .map((sec) => {
+        const hay = `${sec.heading} ${sec.content}`.toLowerCase();
+        let score = 0;
+        if (sec.heading.toLowerCase().includes(sectionQuery.toLowerCase())) score += 50;
+        for (const t of queryTokens) {
+          if (sec.heading.toLowerCase().includes(t)) score += 20;
+          if (hay.includes(t)) score += 5;
+        }
+        return { sec, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (ranked.length > 0) {
+      selectedMarkdown = ranked
+        .slice(0, 4)
+        .map((x) => `${'#'.repeat(x.sec.level)} ${x.sec.heading}\n\n${x.sec.content}`)
+        .join('\n\n');
+    }
+  }
+
+  return { outline, selectedMarkdown };
+}
+
+async function fetchSingleHelpTopic(canonicalUrl, options = {}) {
   const parsedUrl = new URL(canonicalUrl);
   if (parsedUrl.hostname.toLowerCase() !== 'help.sap.com') {
     throw new Error('readSapHelpPage only supports help.sap.com URLs.');
   }
 
-  const charBudget = Math.min(Math.max(Number(maxChars) || 2800, 800), 3000);
   let htmlBody = '';
   let pageTitle = '';
   let cacheHit = false;
   let fetchedAt = new Date().toISOString();
   let rawBytes = 0;
-  let resolvedSourceUrl = canonicalUrl;
 
-  // Handle SAP Help Portal SPA /docs/... URLs via official http.svc metadata + pagecontent endpoints
   const docsMatch = parsedUrl.pathname.match(/^\/docs\/([^/]+)\/([^/]+)(?:\/([^/]+))?/);
   if (docsMatch) {
     const [, productUrl, deliverableUrl, topicUrl] = docsMatch;
@@ -1576,13 +1808,11 @@ export async function readSapHelpPage({ url, sectionQuery, maxChars = 2800 } = {
           cacheHit = dmRes.cacheHit && pcRes.cacheHit;
           fetchedAt = pcRes.fetchedAt;
           rawBytes = pcRes.byteLength;
-          resolvedSourceUrl = canonicalUrl;
         }
       }
     }
   }
 
-  // Fallback for direct HTML pages on help.sap.com (non-SPA)
   if (!htmlBody) {
     const directRes = await fetchOfficialSap(canonicalUrl, { ...options, accept: 'text/html, application/json' });
     if (!directRes.ok) {
@@ -1598,80 +1828,501 @@ export async function readSapHelpPage({ url, sectionQuery, maxChars = 2800 } = {
       return {
         ok: false,
         isSpaShell: true,
-        specType: 'help-portal-slice',
         sourceUrl: canonicalUrl,
         title: pageTitle || 'SAP Help Portal',
-        message:
-          'This SAP Help Portal URL is a client-rendered shell (for example an ahp2 alias). Use search_sap_help to obtain a /docs/... topic URL, which this tool fetches via http.svc/pagecontent.',
-        outline: [],
-        content: '',
-        stats: { rawBytes, sliceBytes: 0, reductionPercent: 0 }
+        rawBytes
       };
     }
   }
 
-  const markdown = htmlToCleanMarkdown(htmlBody);
+  const markdown = htmlToCleanMarkdown(htmlBody, canonicalUrl);
+  const { codeBlocks, tables, childLinks } = extractHelpArtifacts(htmlBody, canonicalUrl);
+  const techNameMatch = markdown.match(/Technical name:\s*`?([A-Za-z0-9_]+)`?/i);
+  const technicalEntityName = techNameMatch ? techNameMatch[1] : null;
   const sections = splitMarkdownSections(markdown);
-  const outline = sections.map((s) => ({
-    heading: s.heading,
-    level: s.level,
-    chars: s.content.length
-  }));
+  const headingTitle =
+    sections[0]?.heading === 'Overview' && sections[1]?.heading ? sections[1].heading : sections[0]?.heading;
 
-  let selectedMarkdown = markdown;
-  let matchedSections = null;
+  return {
+    ok: true,
+    isSpaShell: false,
+    sourceUrl: canonicalUrl,
+    title: pageTitle || headingTitle || 'SAP Help Portal Topic',
+    technicalEntityName,
+    markdown,
+    codeBlocks,
+    tables,
+    childLinks,
+    cacheHit,
+    fetchedAt,
+    rawBytes
+  };
+}
 
-  if (sectionQuery && sections.length > 0) {
-    const queryTokens = tokenizeQuery(sectionQuery);
-    const ranked = sections
-      .map((sec) => {
-        const hay = `${sec.heading} ${sec.content}`.toLowerCase();
-        let score = 0;
-        if (sec.heading.toLowerCase().includes(sectionQuery.toLowerCase())) score += 50;
-        for (const t of queryTokens) {
-          if (sec.heading.toLowerCase().includes(t)) score += 20;
-          if (hay.includes(t)) score += 5;
-        }
-        return { sec, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score);
-
-    if (ranked.length > 0) {
-      matchedSections = ranked.slice(0, 4).map((x) => x.sec);
-      selectedMarkdown = matchedSections
-        .map((s) => `${'#'.repeat(s.level)} ${s.heading}\n\n${s.content}`)
-        .join('\n\n');
-    }
+/**
+ * Reads and slices an official help.sap.com documentation page live,
+ * optionally traversing relevant nested child links up to maxDepth (<= 3) safely within budget.
+ */
+export async function readSapHelpPage(
+  { url, sectionQuery, followQuery, depth = 2, maxChildPages = 2, maxChars = 3000 } = {},
+  options = {}
+) {
+  const canonicalUrl = assertOfficialSapUrl(url);
+  const parsedUrl = new URL(canonicalUrl);
+  if (parsedUrl.hostname.toLowerCase() !== 'help.sap.com') {
+    throw new Error('readSapHelpPage only supports help.sap.com URLs.');
   }
 
-  const truncated = selectedMarkdown.length > charBudget;
-  const contentSlice = truncated ? `${selectedMarkdown.slice(0, charBudget)}\n\n... [Truncated; pass sectionQuery to slice a specific heading]` : selectedMarkdown;
+  const maxDepth = Math.min(Math.max(Number(depth) || 2, 1), 3);
+  const perHopLimit = Math.min(Math.max(Number(maxChildPages) || 2, 1), 2);
+  const MAX_TOTAL_PAGES = 4;
+  const charBudget = Math.min(Math.max(Number(maxChars) || 3000, 800), 3200);
+  const queryTokens = tokenizeQuery(`${followQuery || ''} ${sectionQuery || ''}`);
 
-  const headingTitle =
-    outline[0]?.heading === 'Overview' && outline[1]?.heading ? outline[1].heading : outline[0]?.heading;
+  const visited = new Set([stripFragment(canonicalUrl)]);
+  let currentLayer = [{ url: canonicalUrl, depth: 1 }];
+  const traversedPages = [];
+  const allCodeBlocks = [];
+  const allTables = [];
+  const remainingLinks = [];
+  const seenRemainingUrls = new Set();
+
+  let rootPage = null;
+  let totalRawBytes = 0;
+  let allCacheHits = true;
+  let latestFetchedAt = new Date().toISOString();
+  let depthReached = 1;
+
+  while (currentLayer.length > 0 && traversedPages.length < MAX_TOTAL_PAGES) {
+    const remainingSlots = MAX_TOTAL_PAGES - traversedPages.length;
+    const batch = currentLayer.slice(0, remainingSlots);
+    const fetchedBatch = await Promise.all(
+      batch.map(async (item) => {
+        try {
+          const page = await fetchSingleHelpTopic(item.url, options);
+          return { item, page, error: null };
+        } catch (err) {
+          return { item, page: null, error: err };
+        }
+      })
+    );
+
+    const nextLayer = [];
+
+    for (const { item, page, error } of fetchedBatch) {
+      if (error || !page) {
+        if (!rootPage) throw new Error(`Failed to read SAP Help page "${item.url}".`);
+        continue;
+      }
+
+      if (page.isSpaShell) {
+        if (!rootPage) {
+          return {
+            ok: false,
+            isSpaShell: true,
+            specType: 'help-portal-slice',
+            sourceUrl: canonicalUrl,
+            title: page.title || 'SAP Help Portal',
+            message:
+              'This SAP Help Portal URL is a client-rendered shell (for example an ahp2 alias). Use search_sap_help to obtain a /docs/... topic URL, which this tool fetches via http.svc/pagecontent.',
+            outline: [],
+            content: '',
+            childLinks: [],
+            traversedPages: [],
+            depthReached: 0,
+            stats: { rawBytes: page.rawBytes, sliceBytes: 0, reductionPercent: 0 }
+          };
+        }
+        continue;
+      }
+
+      if (!rootPage) rootPage = page;
+      totalRawBytes += page.rawBytes;
+      allCacheHits = allCacheHits && page.cacheHit;
+      latestFetchedAt = page.fetchedAt;
+      depthReached = Math.max(depthReached, item.depth);
+
+      const { outline, selectedMarkdown } = selectRelevantSectionMarkdown(
+        page.markdown,
+        item.depth === 1 ? sectionQuery : followQuery || sectionQuery
+      );
+
+      traversedPages.push({
+        depth: item.depth,
+        title: page.title,
+        url: page.sourceUrl,
+        outline,
+        excerpt: selectedMarkdown
+      });
+
+      for (const cb of page.codeBlocks) {
+        if (allCodeBlocks.length < 4 && !allCodeBlocks.includes(cb)) {
+          allCodeBlocks.push(cb);
+        }
+      }
+      for (const tbl of page.tables) {
+        if (allTables.length < 6) {
+          allTables.push({
+            ...tbl,
+            sourceUrl: page.sourceUrl,
+            pageTitle: page.title,
+            technicalEntityName: page.technicalEntityName || null
+          });
+        }
+      }
+
+      const rankedChildren = [...page.childLinks]
+        .map((lnk) => ({ lnk, score: scoreHelpChildLink(lnk, queryTokens) }))
+        .sort((a, b) => b.score - a.score);
+
+      let scheduledFromHere = 0;
+      for (const { lnk } of rankedChildren) {
+        const cleanLinkUrl = stripFragment(lnk.url);
+        if (visited.has(cleanLinkUrl)) continue;
+
+        if (
+          item.depth < maxDepth &&
+          scheduledFromHere < perHopLimit &&
+          traversedPages.length + nextLayer.length < MAX_TOTAL_PAGES &&
+          lnk.url.includes('/docs/')
+        ) {
+          visited.add(cleanLinkUrl);
+          nextLayer.push({ url: lnk.url, depth: item.depth + 1 });
+          scheduledFromHere += 1;
+        } else if (!seenRemainingUrls.has(cleanLinkUrl) && remainingLinks.length < 15) {
+          seenRemainingUrls.add(cleanLinkUrl);
+          remainingLinks.push(lnk);
+        }
+      }
+    }
+
+    currentLayer = nextLayer;
+  }
+
+  // Allocate budget cleanly across traversed depths
+  const perPageBudget = Math.max(700, Math.floor(charBudget / Math.max(traversedPages.length, 1)));
+  const combinedParts = traversedPages.map((tp) => {
+    const header = `[Depth ${tp.depth}] ${tp.title} (${tp.url})`;
+    const body =
+      tp.excerpt.length > perPageBudget ? `${tp.excerpt.slice(0, perPageBudget)}... [truncated]` : tp.excerpt;
+    return `${header}\n${body}`;
+  });
+  const combinedRaw = combinedParts.join('\n\n---\n\n');
+  const truncated = combinedRaw.length > charBudget;
+  const contentSlice = truncated
+    ? `${combinedRaw.slice(0, charBudget)}\n\n... [Truncated; pass sectionQuery or followQuery to target a specific heading]`
+    : combinedRaw;
 
   const result = {
     ok: true,
     specType: 'help-portal-slice',
-    sourceUrl: resolvedSourceUrl,
-    officialUrl: resolvedSourceUrl,
-    title: pageTitle || headingTitle || 'SAP Help Portal Topic',
+    sourceUrl: canonicalUrl,
+    officialUrl: canonicalUrl,
+    title: rootPage?.title || 'SAP Help Portal Topic',
     sectionQuery: sectionQuery || null,
-    outline,
+    followQuery: followQuery || null,
+    depthReached,
+    traversedPages: traversedPages.map((tp) => ({
+      depth: tp.depth,
+      title: tp.title,
+      url: tp.url
+    })),
+    outline: traversedPages[0]?.outline || [],
+    codeBlocks: allCodeBlocks,
+    tables: allTables,
+    childLinks: remainingLinks,
     content: contentSlice,
     truncated,
-    cacheHit,
-    fetchedAt
+    cacheHit: allCacheHits,
+    fetchedAt: latestFetchedAt
   };
 
   const sliceBytes = Buffer.byteLength(contentSlice, 'utf8');
   result.stats = {
-    rawBytes,
+    rawBytes: totalRawBytes,
     sliceBytes,
-    reductionPercent: rawBytes > 0 ? Number((((rawBytes - sliceBytes) / rawBytes) * 100).toFixed(1)) : 0
+    reductionPercent: totalRawBytes > 0 ? Number((((totalRawBytes - sliceBytes) / totalRawBytes) * 100).toFixed(1)) : 0
   };
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Unified Coding Spec Builder (Machine-Consumable Output + Completeness)
+// ---------------------------------------------------------------------------
+
+function extractOperationsFromCodeBlocks(codeBlocks, sourceUrl) {
+  const ops = [];
+  const seen = new Set();
+  const httpRegex = /\b(GET|POST|PUT|PATCH|DELETE)\s+(?:https?:\/\/[^\s/]+|<[^>]+>)?(\/[^\s`"'<>]+)/gi;
+
+  for (const block of codeBlocks || []) {
+    let m;
+    while ((m = httpRegex.exec(block)) !== null) {
+      const method = m[1].toUpperCase();
+      const path = m[2];
+      const key = `${method} ${path}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        ops.push({ method, path, sourceUrl });
+      }
+    }
+  }
+  return ops;
+}
+
+function extractEntitiesFromHelpTables(tables, contentText) {
+  const entities = [];
+  const techNameMatch = String(contentText || '').match(/Technical name:\s*`?([A-Za-z0-9_]+)`?/i);
+  const defaultEntitySet = techNameMatch ? techNameMatch[1] : null;
+
+  for (const tbl of tables || []) {
+    const headersLower = (tbl.headers || []).map((h) => h.toLowerCase());
+    const propIdx = headersLower.findIndex((h) => h.includes('property') || h.includes('field'));
+    const necIdx = headersLower.findIndex((h) => h.includes('necessity') || h.includes('mandatory') || h.includes('required'));
+    if (propIdx === -1 || necIdx === -1) continue;
+
+    const mandatoryFields = [];
+    const optionalFields = [];
+    for (const row of tbl.rows || []) {
+      const propName = (row[propIdx] || '').trim();
+      const necessity = (row[necIdx] || '').toLowerCase();
+      if (!propName) continue;
+      if (necessity.includes('mandatory') || necessity.includes('required')) {
+        mandatoryFields.push(propName);
+      } else if (necessity.includes('optional')) {
+        optionalFields.push(propName);
+      }
+    }
+    if (mandatoryFields.length > 0 || optionalFields.length > 0) {
+      const resolvedEntityName = tbl.technicalEntityName || defaultEntitySet || tbl.pageTitle || 'UnknownEntity';
+      entities.push({
+        entitySet: resolvedEntityName,
+        entityType: resolvedEntityName,
+        keys: [],
+        mandatoryFields: mandatoryFields.slice(0, 30),
+        optionalFields: optionalFields.slice(0, 30),
+        properties: [],
+        navigationProperties: [],
+        sourceUrl: tbl.sourceUrl || null
+      });
+    }
+  }
+  return entities;
+}
+
+/**
+ * Aggregates all live SAP tool evidence into a deterministic, code-generation-ready codingSpec
+ * with explicit completeness diagnostics.
+ */
+export function buildCodingSpecFromEvidence(toolEvidence = []) {
+  const spec = {
+    apiName: null,
+    title: null,
+    protocol: null,
+    version: null,
+    baseUrls: [],
+    sandboxUrl: null,
+    authentication: {
+      methods: [],
+      csrfRequired: false,
+      requiredHeaders: [],
+      communicationScenarios: []
+    },
+    operations: [],
+    entities: [],
+    samplePayloads: [],
+    sources: [],
+    completeness: {
+      status: 'partial',
+      requiresApiHubKey: false,
+      depthReached: 1,
+      missingParts: [],
+      unfollowedChildLinksCount: 0
+    }
+  };
+
+  const baseUrlSet = new Set();
+  const authMethodSet = new Set();
+  const headerSet = new Set();
+  const commScenarioSet = new Set();
+  const opKeySet = new Set();
+  const entityMap = new Map();
+  const sourceSet = new Set();
+  const payloadSet = new Set();
+  const missingSet = new Set();
+
+  let hasEdmxOrOpenApiSpec = false;
+  let hasApiDetails = false;
+  let hasHelpSlice = false;
+
+  const addSource = (rawUrl) => {
+    if (!rawUrl || typeof rawUrl !== 'string') return;
+    try {
+      sourceSet.add(assertOfficialSapUrl(rawUrl));
+    } catch {
+      // Ignore non-official URLs
+    }
+  };
+
+  for (const item of toolEvidence) {
+    const toolName = item.tool || item.toolName;
+    const out = item.output || item.sliceData;
+    if (!out || typeof out !== 'object') continue;
+
+    if (out.requiresAuth) {
+      spec.completeness.requiresApiHubKey = true;
+      missingSet.add('Raw OpenAPI/EDMX /$value download requires SAP_API_HUB_KEY');
+      continue;
+    }
+
+    addSource(out.officialUrl || out.sourceUrl);
+
+    if (toolName === 'get_sap_api_details' && out.found) {
+      hasApiDetails = true;
+      spec.apiName = out.name || spec.apiName;
+      spec.title = out.title || spec.title;
+      spec.protocol = out.serviceCode || spec.protocol;
+      spec.version = out.version || spec.version;
+      addSource(out.officialUrls?.hubOverview);
+
+      for (const srv of out.servers || []) {
+        if (srv.includes('sandbox.api.sap.com')) {
+          spec.sandboxUrl = srv;
+        } else {
+          baseUrlSet.add(srv);
+        }
+      }
+
+      const labels = out.documentationLabels || {};
+      for (const m of labels['Authentication Methods'] || []) authMethodSet.add(m);
+      for (const cs of labels['Communication Scenario'] || []) commScenarioSet.add(cs);
+
+      if (out.rawSpecDownloadRequiresApiKey) {
+        spec.completeness.requiresApiHubKey = true;
+      }
+      if (['ODATA', 'ODATAV4'].includes((out.serviceCode || '').toUpperCase())) {
+        spec.authentication.csrfRequired = true;
+        headerSet.add('X-CSRF-Token (required for POST/PATCH/PUT/DELETE; fetch via GET with X-CSRF-Token: Fetch)');
+        headerSet.add('Accept: application/json');
+      }
+    }
+
+    if (toolName === 'outline_sap_spec' && out.ok) {
+      hasEdmxOrOpenApiSpec = true;
+      spec.protocol = spec.protocol || (out.specType === 'openapi' ? 'REST' : 'ODATA');
+      spec.title = spec.title || out.info?.title || null;
+      for (const ep of out.endpoints || []) {
+        const k = `${ep.method} ${ep.path}`;
+        if (!opKeySet.has(k)) {
+          opKeySet.add(k);
+          spec.operations.push({ method: ep.method, path: ep.path, summary: ep.summary || '', sourceUrl: out.sourceUrl });
+        }
+      }
+    }
+
+    if (toolName === 'slice_openapi_endpoint' && out.ok && out.found) {
+      hasEdmxOrOpenApiSpec = true;
+      const k = `${out.method} ${out.path}`;
+      if (!opKeySet.has(k)) opKeySet.add(k);
+      spec.operations.unshift({
+        method: out.method,
+        path: out.path,
+        summary: out.operation?.summary || '',
+        parameters: out.operation?.parameters || [],
+        requestBody: out.operation?.requestBody || null,
+        responses: out.operation?.responses || {},
+        resolvedSchemas: out.resolvedSchemas || {},
+        sourceUrl: out.sourceUrl
+      });
+    }
+
+    if (toolName === 'slice_edmx_entity' && out.ok && out.found) {
+      hasEdmxOrOpenApiSpec = true;
+      const cs = out.compactSchema || {};
+      const keyName = out.entitySet?.name || cs.name || out.entityType?.name;
+      if (keyName) {
+        entityMap.set(keyName, {
+          entitySet: out.entitySet?.name || keyName,
+          entityType: cs.fullName || out.entityType?.fullName || null,
+          keys: cs.keys || out.entityType?.keys || [],
+          mandatoryFields: [],
+          optionalFields: [],
+          properties: cs.properties || [],
+          navigationProperties: cs.navigationProperties || [],
+          sourceUrl: out.sourceUrl
+        });
+      }
+    }
+
+    if (toolName === 'read_sap_help_page' && out.ok) {
+      hasHelpSlice = true;
+      if (out.depthReached) {
+        spec.completeness.depthReached = Math.max(spec.completeness.depthReached, out.depthReached);
+      }
+      if (Array.isArray(out.childLinks)) {
+        spec.completeness.unfollowedChildLinksCount += out.childLinks.length;
+      }
+      for (const tp of out.traversedPages || []) addSource(tp.url);
+
+      for (const cb of out.codeBlocks || []) {
+        if (/X-CSRF-Token/i.test(cb)) {
+          spec.authentication.csrfRequired = true;
+          headerSet.add('X-CSRF-Token');
+        }
+        if (/Content-Type:\s*application\/json/i.test(cb)) {
+          headerSet.add('Content-Type: application/json');
+        }
+        if (cb.includes('{') && payloadSet.size < 3) {
+          payloadSet.add(cb.slice(0, 750));
+        }
+      }
+
+      for (const op of extractOperationsFromCodeBlocks(out.codeBlocks, out.sourceUrl)) {
+        const k = `${op.method} ${op.path}`;
+        if (!opKeySet.has(k)) {
+          opKeySet.add(k);
+          spec.operations.push(op);
+        }
+      }
+
+      for (const ent of extractEntitiesFromHelpTables(out.tables, out.content)) {
+        const existing = entityMap.get(ent.entitySet);
+        if (existing) {
+          existing.mandatoryFields = Array.from(new Set([...existing.mandatoryFields, ...ent.mandatoryFields]));
+          existing.optionalFields = Array.from(new Set([...existing.optionalFields, ...ent.optionalFields]));
+        } else {
+          entityMap.set(ent.entitySet, ent);
+        }
+      }
+    }
+  }
+
+  spec.baseUrls = Array.from(baseUrlSet);
+  spec.authentication.methods = Array.from(authMethodSet);
+  spec.authentication.requiredHeaders = Array.from(headerSet);
+  spec.authentication.communicationScenarios = Array.from(commScenarioSet);
+  spec.entities = Array.from(entityMap.values());
+  spec.samplePayloads = Array.from(payloadSet);
+  spec.sources = Array.from(sourceSet);
+
+  if (spec.completeness.requiresApiHubKey && !hasEdmxOrOpenApiSpec) {
+    missingSet.add('Full machine-readable EDMX/OpenAPI schema requires SAP_API_HUB_KEY for /$value downloads');
+  }
+  if (!hasApiDetails && !hasEdmxOrOpenApiSpec && !hasHelpSlice) {
+    missingSet.add('No API metadata, spec slice, or Help Portal slice was executed');
+  }
+  if (spec.operations.length === 0 && spec.entities.length === 0) {
+    missingSet.add('No endpoint operations or entity property definitions were extracted yet');
+  }
+
+  spec.completeness.missingParts = Array.from(missingSet);
+  spec.completeness.status =
+    spec.completeness.missingParts.length === 0 &&
+    (hasEdmxOrOpenApiSpec || (hasApiDetails && hasHelpSlice && (spec.operations.length > 0 || spec.entities.length > 0)))
+      ? 'complete'
+      : 'partial';
+
+  return spec;
 }
 
 // ---------------------------------------------------------------------------
@@ -1824,21 +2475,33 @@ export const SAP_TOOL_DEFINITIONS = [
   {
     name: 'read_sap_help_page',
     description:
-      'Step 3d (Precision Slice Docs): Fetch and convert an official help.sap.com documentation page into clean Markdown with a section outline, optionally slicing only sections matching sectionQuery.',
+      'Step 3d (Precision Slice Docs): Fetch an official help.sap.com topic page, resolve nested child links, and optionally traverse relevant child pages (depth 1-3) into compact Markdown, structured tables, and code/payload blocks.',
     parameters: {
       type: 'object',
       properties: {
         url: {
           type: 'string',
-          description: 'Official https://help.sap.com/... page URL returned by search_sap_help or get_sap_api_details.'
+          description: 'Official https://help.sap.com/... page URL returned by search_sap_help.'
         },
         sectionQuery: {
           type: 'string',
           description: 'Optional keyword/heading query to slice only the relevant sections.'
         },
+        followQuery: {
+          type: 'string',
+          description: 'Optional keywords to rank which nested child links to follow (e.g., "create sales order header mandatory").'
+        },
+        depth: {
+          type: 'integer',
+          description: 'Traversal depth (1-3, default 2; follows top relevant child links cleanly with cycle protection).'
+        },
+        maxChildPages: {
+          type: 'integer',
+          description: 'Maximum child links to follow per hop (1-2, default 2).'
+        },
         maxChars: {
           type: 'integer',
-          description: 'Optional character budget (800-3000, default 2800).'
+          description: 'Optional character budget (800-3200, default 3000).'
         }
       },
       required: ['url']

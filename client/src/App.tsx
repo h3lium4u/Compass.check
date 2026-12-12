@@ -36,6 +36,32 @@ interface SliceStats {
   reductionPercent?: number;
 }
 
+interface CodingSpec {
+  apiName: string | null;
+  title: string | null;
+  protocol: string | null;
+  version: string | null;
+  baseUrls: string[];
+  sandboxUrl: string | null;
+  authentication: {
+    methods: string[];
+    csrfRequired: boolean;
+    requiredHeaders: string[];
+    communicationScenarios: string[];
+  };
+  operations: Array<Record<string, unknown>>;
+  entities: Array<Record<string, unknown>>;
+  samplePayloads: string[];
+  sources: string[];
+  completeness: {
+    status: 'complete' | 'partial';
+    requiresApiHubKey: boolean;
+    depthReached: number;
+    missingParts: string[];
+    unfollowedChildLinksCount: number;
+  };
+}
+
 interface ToolTraceItem {
   id: string;
   stepNumber: number;
@@ -44,7 +70,7 @@ interface ToolTraceItem {
   args: Record<string, unknown>;
   durationMs: number;
   cacheHit: boolean;
-  status: 'ok' | 'error';
+  status: 'ok' | 'error' | 'skipped-duplicate';
   summary: string;
   stats: SliceStats | null;
   sliceData: Record<string, unknown>;
@@ -58,6 +84,7 @@ interface ChatMessage {
   model?: string;
   toolTrace?: ToolTraceItem[];
   citations?: Citation[];
+  codingSpec?: CodingSpec | null;
 }
 
 interface HealthState {
@@ -543,7 +570,7 @@ function StructuredSliceView({
                 </a>
                 <Button
                   design="Emphasized"
-                  onClick={() => onRunQuickTool('read_sap_help_page', { url: item.url, maxChars: 6000 })}
+                  onClick={() => onRunQuickTool('read_sap_help_page', { url: item.url, depth: 2, maxChars: 3000 })}
                 >
                   Slice Page
                 </Button>
@@ -559,6 +586,24 @@ function StructuredSliceView({
   if (data.specType === 'help-portal-slice') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+        {Array.isArray(data.traversedPages) && data.traversedPages.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', alignItems: 'center' }}>
+            <Tag design="Information" hideStateIcon size="S">
+              Depth {data.depthReached || 1}
+            </Tag>
+            {data.traversedPages.map((tp: any) => (
+              <a
+                key={tp.url}
+                href={tp.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="citation-pill"
+              >
+                D{tp.depth}: {tp.title}
+              </a>
+            ))}
+          </div>
+        )}
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
           {(data.outline || []).map((sec: any, idx: number) => (
             <Button
@@ -568,7 +613,8 @@ function StructuredSliceView({
                 onRunQuickTool('read_sap_help_page', {
                   url: data.sourceUrl,
                   sectionQuery: sec.heading,
-                  maxChars: 6000
+                  depth: 2,
+                  maxChars: 3000
                 })
               }
             >
@@ -577,6 +623,28 @@ function StructuredSliceView({
           ))}
         </div>
         <MarkdownView content={String(data.content || '')} />
+        {Array.isArray(data.childLinks) && data.childLinks.length > 0 && (
+          <Panel headerText={`Nested Child Links (${data.childLinks.length})`} collapsed>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+              {data.childLinks.map((lnk: any) => (
+                <div
+                  key={lnk.url}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}
+                >
+                  <a href={lnk.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.78rem' }}>
+                    {lnk.title}
+                  </a>
+                  <Button
+                    design="Transparent"
+                    onClick={() => onRunQuickTool('read_sap_help_page', { url: lnk.url, depth: 2, maxChars: 3000 })}
+                  >
+                    Slice Child
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </Panel>
+        )}
       </div>
     );
   }
@@ -593,6 +661,8 @@ export default function App() {
   const [directLoading, setDirectLoading] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [activeSlice, setActiveSlice] = useState<ToolTraceItem | null>(null);
+  const [activeCodingSpec, setActiveCodingSpec] = useState<CodingSpec | null>(null);
+  const [copiedSpec, setCopiedSpec] = useState(false);
   const [quickQuery, setQuickQuery] = useState('Business Partner');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionGroqKey, setSessionGroqKey] = useState('');
@@ -673,10 +743,14 @@ export default function App() {
         timestamp: new Date().toLocaleTimeString(),
         model: data.model,
         toolTrace: data.toolTrace || [],
-        citations: data.citations || []
+        citations: data.citations || [],
+        codingSpec: data.codingSpec || null
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
+      if (data.codingSpec) {
+        setActiveCodingSpec(data.codingSpec);
+      }
       if (data.activeSlice) {
         setActiveSlice(data.activeSlice);
       } else if (data.toolTrace?.length) {
@@ -1000,7 +1074,7 @@ export default function App() {
               </div>
             )}
 
-            {!activeSlice && !directLoading && (
+            {!activeSlice && !activeCodingSpec && !directLoading && (
               <IllustratedMessage
                 name="NoData"
                 titleText="No Live Spec Slice Selected"
@@ -1008,16 +1082,67 @@ export default function App() {
               />
             )}
 
-            {activeSlice && (
+            {(activeSlice || activeCodingSpec) && (
               <TabContainer>
                 <Tab text="Structured View" selected>
                   <div style={{ paddingTop: '0.5rem' }}>
-                    <StructuredSliceView trace={activeSlice} onRunQuickTool={runQuickTool} />
+                    {activeSlice ? (
+                      <StructuredSliceView trace={activeSlice} onRunQuickTool={runQuickTool} />
+                    ) : (
+                      <Text>Select a Tool Trace step to view its structured slice.</Text>
+                    )}
+                  </div>
+                </Tab>
+                <Tab text="Coding Spec (JSON)">
+                  <div style={{ paddingTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                    {activeCodingSpec ? (
+                      <>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <Tag
+                              design={activeCodingSpec.completeness.status === 'complete' ? 'Positive' : 'Critical'}
+                              size="S"
+                            >
+                              {activeCodingSpec.completeness.status === 'complete'
+                                ? 'Completeness: Complete'
+                                : 'Completeness: Partial'}
+                            </Tag>
+                            <Tag design="Information" hideStateIcon size="S">
+                              Max Depth: {activeCodingSpec.completeness.depthReached}
+                            </Tag>
+                            <Tag design="Neutral" hideStateIcon size="S">
+                              {activeCodingSpec.operations.length} ops • {activeCodingSpec.entities.length} entities
+                            </Tag>
+                          </div>
+                          <Button
+                            design="Transparent"
+                            icon="copy"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(JSON.stringify(activeCodingSpec, null, 2));
+                              setCopiedSpec(true);
+                              setTimeout(() => setCopiedSpec(false), 1800);
+                            }}
+                          >
+                            {copiedSpec ? 'Copied!' : 'Copy JSON'}
+                          </Button>
+                        </div>
+
+                        {activeCodingSpec.completeness.missingParts.length > 0 && (
+                          <MessageStrip design="Information" hideCloseButton>
+                            Missing/Auth-gated: {activeCodingSpec.completeness.missingParts.join(' • ')}
+                          </MessageStrip>
+                        )}
+
+                        <pre className="json-viewer">{JSON.stringify(activeCodingSpec, null, 2)}</pre>
+                      </>
+                    ) : (
+                      <Text>Run a chat query to generate an aggregated Coding Spec contract.</Text>
+                    )}
                   </div>
                 </Tab>
                 <Tab text="Raw JSON Slice">
                   <div style={{ paddingTop: '0.5rem' }}>
-                    <pre className="json-viewer">{JSON.stringify(activeSlice.sliceData, null, 2)}</pre>
+                    <pre className="json-viewer">{JSON.stringify(activeSlice?.sliceData || {}, null, 2)}</pre>
                   </div>
                 </Tab>
               </TabContainer>

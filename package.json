@@ -5,16 +5,34 @@
   "description": "SAP Official Live Spec Assistant (Zero-RAG, Host-Locked to api.sap.com & help.sap.com)",
   "type": "module",
   "scripts": {
-    "build": "npm --prefix client install && npm --prefix client run build",
+    "dev": "vite",
+    "dev:client": "vite",
+    "dev:server": "node --watch server/index.js",
     "start": "node server/index.js",
-    "dev:server": "npm --prefix server run dev",
-    "dev:client": "npm --prefix client run dev"
+    "build": "tsc -p client/tsconfig.app.json && vite build",
+    "lint": "oxlint client/src",
+    "preview": "vite preview"
   },
   "dependencies": {
+    "@ui5/webcomponents": "^2.29.0",
+    "@ui5/webcomponents-fiori": "^2.29.0",
+    "@ui5/webcomponents-icons": "^2.29.0",
+    "@ui5/webcomponents-react": "^2.29.1",
     "cors": "^2.8.6",
     "dotenv": "^16.6.1",
     "express": "^4.22.3",
-    "groq-sdk": "^1.6.0"
+    "groq-sdk": "^1.6.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "oxlint": "^1.94.0",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0"
   },
   "engines": {
     "node": ">=20.0.0"
