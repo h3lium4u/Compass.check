@@ -261,10 +261,98 @@ function stripHtmlTags(input) {
 }
 
 // ---------------------------------------------------------------------------
-// STEP 1: SEARCH (api.sap.com & help.sap.com)
+// STEP 1: SEARCH & SAP DOMAIN SYNONYM EXPANSION (Zero-RAG)
 // ---------------------------------------------------------------------------
 
-const STOP_WORDS = new Set(['sap', 'api', 'the', 'for', 'and', 'with', 'how', 'to', 'in', 'of']);
+const STOP_WORDS = new Set([
+  'sap',
+  'api',
+  'the',
+  'for',
+  'and',
+  'with',
+  'how',
+  'to',
+  'in',
+  'of',
+  'on',
+  'by',
+  'from',
+  'is',
+  'are',
+  'what',
+  'find',
+  'get',
+  'list',
+  'show',
+  'data',
+  'field',
+  'fields',
+  'entity',
+  'endpoint'
+]);
+
+const SAP_SYNONYM_GROUPS = [
+  ['buyer', 'customer', 'client', 'purchaser', 'SoldToParty', 'BusinessPartner', 'Customer', 'BillToParty', 'ShipToParty', 'PayerParty'],
+  ['vendor', 'supplier', 'seller', 'creditor', 'Supplier', 'BusinessPartner', 'InvoicingParty', 'Vendor'],
+  ['material', 'product', 'item', 'sku', 'part', 'article', 'goods', 'Product', 'Material', 'SalesOrderItem', 'PurchaseOrderItem'],
+  ['invoice', 'billing', 'bill', 'receipt', 'BillingDocument', 'SupplierInvoice', 'CustomerInvoice', 'AccountingDocument'],
+  ['po', 'purchase', 'procurement', 'requisition', 'PurchaseOrder', 'PurchaseOrderItem', 'PurchaseRequisition'],
+  ['so', 'sales', 'order', 'SalesOrder', 'SalesOrderItem', 'SalesOrderType'],
+  ['delivery', 'shipping', 'shipment', 'dispatch', 'freight', 'DeliveryDocument', 'OutboundDelivery', 'RequestedDeliveryDate', 'ShippingPoint'],
+  ['price', 'amount', 'cost', 'currency', 'tax', 'NetAmount', 'TotalNetAmount', 'GrossAmount', 'TaxAmount', 'TransactionCurrency'],
+  ['payment', 'terms', 'bank', 'iban', 'PaymentTerms', 'CustomerPaymentTerms', 'BankAccount'],
+  ['company', 'organization', 'org', 'subsidiary', 'CompanyCode', 'SalesOrganization', 'PurchasingOrganization', 'DistributionChannel'],
+  ['plant', 'warehouse', 'factory', 'facility', 'storage', 'Plant', 'StorageLocation', 'Warehouse'],
+  ['address', 'street', 'city', 'country', 'postal', 'zip', 'Address', 'StreetName', 'CityName', 'Country', 'PostalCode'],
+  ['gl', 'ledger', 'journal', 'accounting', 'GLAccount', 'JournalEntry', 'CostCenter', 'ProfitCenter'],
+  ['status', 'approval', 'block', 'hold', 'OverallSDProcessStatus', 'DeliveryBlockReason', 'BillingBlockReason']
+];
+
+const SAP_PHRASE_SYNONYMS = {
+  'sold to': ['SoldToParty', 'BusinessPartner', 'Customer'],
+  'ship to': ['ShipToParty', 'DeliveryDocument'],
+  'bill to': ['BillToParty', 'PayerParty', 'BillingDocument'],
+  'sales order': ['SalesOrder', 'A_SalesOrder', 'SalesOrderItem'],
+  'purchase order': ['PurchaseOrder', 'A_PurchaseOrder', 'PurchaseOrderItem'],
+  'business partner': ['BusinessPartner', 'A_BusinessPartner', 'Customer', 'Supplier'],
+  'delivery date': ['RequestedDeliveryDate', 'DeliveryDate', 'DeliveryDocument'],
+  'payment terms': ['PaymentTerms', 'CustomerPaymentTerms'],
+  'company code': ['CompanyCode'],
+  'sales org': ['SalesOrganization'],
+  'gl account': ['GLAccount']
+};
+
+export const SAP_TERM_SYNONYMS = (() => {
+  const map = {};
+  for (const group of SAP_SYNONYM_GROUPS) {
+    const technicalPriority = group.filter((t) => /[A-Z]/.test(t));
+    const plainTerms = group.filter((t) => !/[A-Z]/.test(t));
+    const orderedGroup = [...technicalPriority, ...plainTerms];
+    for (const term of group) {
+      const key = term.toLowerCase();
+      if (!map[key]) map[key] = [];
+      for (const candidate of orderedGroup) {
+        if (candidate.toLowerCase() !== key && !map[key].includes(candidate)) {
+          map[key].push(candidate);
+        }
+      }
+    }
+  }
+  for (const [phrase, targets] of Object.entries(SAP_PHRASE_SYNONYMS)) {
+    map[phrase] = Array.from(new Set([...(map[phrase] || []), ...targets]));
+  }
+  return map;
+})();
+
+function splitCamelAndWords(text) {
+  return String(text || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2);
+}
 
 function tokenizeQuery(query) {
   return String(query || '')
@@ -273,7 +361,108 @@ function tokenizeQuery(query) {
     .filter((t) => t.length >= 2);
 }
 
-function scoreCatalogItem(item, rawQuery, tokens, serviceType) {
+/**
+ * Expands a plain-English or SAP query into normalized original tokens and SAP technical synonyms.
+ */
+export function expandSapQueryTerms(rawQuery) {
+  const clean = String(rawQuery || '').trim();
+  const qLower = clean.toLowerCase();
+  const baseTokens = tokenizeQuery(clean);
+  const splitTokens = splitCamelAndWords(clean);
+  const originalTokens = Array.from(new Set([...baseTokens, ...splitTokens])).filter(
+    (t) => !STOP_WORDS.has(t)
+  );
+  const effectiveOriginals = originalTokens.length > 0 ? originalTokens : baseTokens;
+
+  const expandedTechnicalTerms = [];
+  const expandedLowerSet = new Set();
+  const addSynonym = (term) => {
+    const t = String(term || '').trim();
+    if (!t) return;
+    if (!expandedTechnicalTerms.includes(t)) expandedTechnicalTerms.push(t);
+    expandedLowerSet.add(t.toLowerCase());
+    for (const part of splitCamelAndWords(t)) {
+      if (!STOP_WORDS.has(part) && part.length >= 3) {
+        expandedLowerSet.add(part);
+      }
+    }
+  };
+
+  for (const [phrase, targets] of Object.entries(SAP_PHRASE_SYNONYMS)) {
+    if (qLower.includes(phrase)) {
+      for (const target of targets) addSynonym(target);
+    }
+  }
+
+  for (const tok of effectiveOriginals) {
+    const syns = SAP_TERM_SYNONYMS[tok];
+    if (Array.isArray(syns)) {
+      for (const s of syns) addSynonym(s);
+    }
+  }
+
+  return {
+    rawQuery: clean,
+    qLower,
+    originalTokens: effectiveOriginals,
+    expandedTechnicalTerms,
+    expandedTokens: Array.from(expandedLowerSet),
+    allTokens: Array.from(new Set([...effectiveOriginals, ...expandedLowerSet]))
+  };
+}
+
+function scoreFieldText(text, queryInfo, { exactWeight = 50, tokenWeight = 22, synonymWeight = 34, subTokenWeight = 10 } = {}) {
+  const raw = String(text || '');
+  if (!raw) return 0;
+  const lower = raw.toLowerCase();
+  const words = splitCamelAndWords(raw);
+  const wordSet = new Set(words);
+  const compactText = lower.replace(/[^a-z0-9]/g, '');
+
+  let score = 0;
+  if (queryInfo.qLower.length >= 3) {
+    if (lower === queryInfo.qLower) score += exactWeight * 2;
+    else if (lower.includes(queryInfo.qLower)) score += exactWeight;
+  }
+
+  for (const tok of queryInfo.originalTokens) {
+    if (wordSet.has(tok) || lower === tok) {
+      score += tokenWeight + 6;
+    } else if (tok.length >= 3 && (lower.includes(tok) || compactText.includes(tok))) {
+      score += tokenWeight;
+    }
+  }
+
+  // Direct technical synonym match (e.g., "buyer" -> "SoldToParty" or "Sold-to Party")
+  let synHits = 0;
+  for (const syn of queryInfo.expandedTechnicalTerms) {
+    const synLower = syn.toLowerCase();
+    const synCompact = synLower.replace(/[^a-z0-9]/g, '');
+    const synWords = splitCamelAndWords(syn).filter((w) => !STOP_WORDS.has(w));
+    if (lower === synLower || compactText === synCompact) {
+      score += synonymWeight + 12;
+      synHits += 1;
+    } else if (synCompact.length >= 4 && compactText.includes(synCompact)) {
+      score += synonymWeight;
+      synHits += 1;
+    } else if (synWords.length >= 2 && synWords.every((w) => wordSet.has(w))) {
+      score += synonymWeight - 4;
+      synHits += 1;
+    }
+  }
+
+  if (synHits === 0) {
+    for (const sub of queryInfo.expandedTokens) {
+      if (sub.length >= 4 && wordSet.has(sub)) {
+        score += subTokenWeight;
+      }
+    }
+  }
+
+  return score;
+}
+
+function scoreCatalogItem(item, rawQuery, tokens, serviceType, queryInfo = null) {
   if (serviceType) {
     const code = (item.ServiceCode || '').toUpperCase();
     if (code !== serviceType.toUpperCase()) return -1;
@@ -304,6 +493,21 @@ function scoreCatalogItem(item, rawQuery, tokens, serviceType) {
     if (shortText.includes(tok)) tokScore = Math.max(tokScore, 10);
     if (tokScore > 0) matchedTokens += 1;
     score += tokScore;
+  }
+
+  // Semantic synonym expansion fallback when plain-English terms don't match SAP catalog titles verbatim
+  if (queryInfo && queryInfo.expandedTechnicalTerms.length > 0) {
+    for (const syn of queryInfo.expandedTechnicalTerms) {
+      const synLower = syn.toLowerCase();
+      const synParts = splitCamelAndWords(syn).filter((w) => !STOP_WORDS.has(w));
+      if (name.includes(synLower) || title.includes(synLower)) {
+        score += 24;
+      } else if (synParts.length >= 2 && synParts.every((p) => title.includes(p) || name.includes(p))) {
+        score += 20;
+      } else if (shortText.includes(synLower)) {
+        score += 10;
+      }
+    }
   }
 
   if (activeTokens.length > 1 && matchedTokens === activeTokens.length) {
@@ -401,11 +605,12 @@ export async function searchSapApis({ query, serviceType, limit = 5 } = {}, opti
   ]);
   ingestResponses(fastResponses);
 
+  const queryInfo = expandSapQueryTerms(cleanQuery);
   const tokens = tokenizeQuery(cleanQuery);
   const scoreSeen = () => {
     const out = [];
     for (const item of seen.values()) {
-      const score = scoreCatalogItem(item, cleanQuery, tokens, serviceType);
+      const score = scoreCatalogItem(item, cleanQuery, tokens, serviceType, queryInfo);
       if (score > 0) out.push({ item, score });
     }
     return out;
@@ -491,6 +696,22 @@ export async function searchSapHelp({ query, product, language = 'en-US', limit 
       res = fbRes;
       json = safeJsonParse(fbRes.text);
       rawResults = json?.data?.results || [];
+    }
+  }
+
+  // Fallback 2: if plain-English terms yielded 0 Help Portal hits, retry with top SAP domain synonyms
+  if (rawResults.length === 0) {
+    const queryInfo = expandSapQueryTerms(cleanQuery);
+    if (queryInfo.expandedTechnicalTerms.length > 0) {
+      params.delete('product');
+      params.set('q', queryInfo.expandedTechnicalTerms.slice(0, 3).join(' '));
+      const synUrl = `https://help.sap.com/http.svc/search?${params.toString()}`;
+      const synRes = await fetchOfficialSap(synUrl, { ...options, accept: 'application/json' });
+      if (synRes.ok) {
+        res = synRes;
+        json = safeJsonParse(synRes.text);
+        rawResults = json?.data?.results || [];
+      }
     }
   }
 
@@ -687,6 +908,30 @@ function parseXmlAttributes(attrText) {
   return attrs;
 }
 
+function extractEdmxDocumentation(innerXml) {
+  const xml = String(innerXml || '');
+  if (!xml || !/Documentation/i.test(xml)) return null;
+  const docMatch = xml.match(/<(?:\w+:)?Documentation\b[^>]*>([\s\S]*?)<\/(?:\w+:)?Documentation>/i);
+  if (!docMatch) return null;
+  const docBody = docMatch[1];
+  const summaryMatch = docBody.match(/<(?:\w+:)?Summary\b[^>]*>([\s\S]*?)<\/(?:\w+:)?Summary>/i);
+  const longMatch = docBody.match(/<(?:\w+:)?LongDescription\b[^>]*>([\s\S]*?)<\/(?:\w+:)?LongDescription>/i);
+  const parts = [];
+  if (summaryMatch) parts.push(stripHtmlTags(decodeXmlEntities(summaryMatch[1])));
+  if (longMatch) parts.push(stripHtmlTags(decodeXmlEntities(longMatch[1])));
+  const combined = parts.length > 0 ? parts.filter(Boolean).join(' - ') : stripHtmlTags(decodeXmlEntities(docBody));
+  return combined ? combined.slice(0, 240) : null;
+}
+
+function extractXmlAnnotations(attrs, innerXml = '') {
+  return {
+    label: attrs['sap:label'] || null,
+    heading: attrs['sap:heading'] || null,
+    quickInfo: attrs['sap:quickinfo'] || null,
+    documentation: extractEdmxDocumentation(innerXml)
+  };
+}
+
 /**
  * Pure-JS OData EDMX ($metadata) parser supporting OData V2 and V4.
  */
@@ -713,6 +958,11 @@ export function parseEdmx(xmlText) {
     while ((etMatch = etRegex.exec(body)) !== null) {
       const etAttrs = parseXmlAttributes(etMatch[1]);
       const etBody = etMatch[2];
+      const etOwnHeaderXml = etBody.replace(
+        /<(?:\w+:)?(?:Key|Property|NavigationProperty)\b[\s\S]*?(?:\/>|<\/(?:\w+:)?(?:Key|Property|NavigationProperty)>)/gi,
+        ''
+      );
+      const etAnn = extractXmlAnnotations(etAttrs, etOwnHeaderXml);
 
       const keys = [];
       const keyBlock = etBody.match(/<(?:\w+:)?Key\b[^>]*>([\s\S]*?)<\/(?:\w+:)?Key>/i);
@@ -730,6 +980,7 @@ export function parseEdmx(xmlText) {
       let propMatch;
       while ((propMatch = propRegex.exec(etBody)) !== null) {
         const pa = parseXmlAttributes(propMatch[1]);
+        const pAnn = extractXmlAnnotations(pa, propMatch[2] || '');
         properties.push({
           name: pa.Name,
           type: pa.Type,
@@ -737,8 +988,10 @@ export function parseEdmx(xmlText) {
           maxLength: pa.MaxLength || null,
           precision: pa.Precision || null,
           scale: pa.Scale || null,
-          label: pa['sap:label'] || null,
-          quickInfo: pa['sap:quickinfo'] || null,
+          label: pAnn.label,
+          heading: pAnn.heading,
+          quickInfo: pAnn.quickInfo,
+          documentation: pAnn.documentation,
           creatable: pa['sap:creatable'] || null,
           updatable: pa['sap:updatable'] || null,
           filterable: pa['sap:filterable'] || null
@@ -750,13 +1003,16 @@ export function parseEdmx(xmlText) {
       let navMatch;
       while ((navMatch = navRegex.exec(etBody)) !== null) {
         const na = parseXmlAttributes(navMatch[1]);
+        const nAnn = extractXmlAnnotations(na, navMatch[2] || '');
         navigationProperties.push({
           name: na.Name,
           type: na.Type || null,
           relationship: na.Relationship || null,
           fromRole: na.FromRole || null,
           toRole: na.ToRole || null,
-          partner: na.Partner || null
+          partner: na.Partner || null,
+          label: nAnn.label,
+          documentation: nAnn.documentation
         });
       }
 
@@ -766,6 +1022,10 @@ export function parseEdmx(xmlText) {
         fullName: `${ns}.${etAttrs.Name}`,
         baseType: etAttrs.BaseType || null,
         hasStream: etAttrs.HasStream === 'true',
+        label: etAnn.label,
+        heading: etAnn.heading,
+        quickInfo: etAnn.quickInfo,
+        documentation: etAnn.documentation,
         keys,
         properties,
         navigationProperties
@@ -778,23 +1038,36 @@ export function parseEdmx(xmlText) {
     while ((ctMatch = ctRegex.exec(body)) !== null) {
       const ctAttrs = parseXmlAttributes(ctMatch[1]);
       const ctBody = ctMatch[2];
+      const ctOwnHeaderXml = ctBody.replace(
+        /<(?:\w+:)?Property\b[\s\S]*?(?:\/>|<\/(?:\w+:)?Property>)/gi,
+        ''
+      );
+      const ctAnn = extractXmlAnnotations(ctAttrs, ctOwnHeaderXml);
       const properties = [];
-      const propRegex = /<(?:\w+:)?Property\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:\w+:)?Property>)/gi;
+      const propRegex = /<(?:\w+:)?Property\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?Property>)/gi;
       let propMatch;
       while ((propMatch = propRegex.exec(ctBody)) !== null) {
         const pa = parseXmlAttributes(propMatch[1]);
+        const pAnn = extractXmlAnnotations(pa, propMatch[2] || '');
         properties.push({
           name: pa.Name,
           type: pa.Type,
           nullable: pa.Nullable !== 'false',
           maxLength: pa.MaxLength || null,
-          label: pa['sap:label'] || null
+          label: pAnn.label,
+          heading: pAnn.heading,
+          quickInfo: pAnn.quickInfo,
+          documentation: pAnn.documentation
         });
       }
       complexTypes.push({
         namespace: ns,
         name: ctAttrs.Name,
         fullName: `${ns}.${ctAttrs.Name}`,
+        label: ctAnn.label,
+        heading: ctAnn.heading,
+        quickInfo: ctAnn.quickInfo,
+        documentation: ctAnn.documentation,
         properties
       });
     }
@@ -820,13 +1093,18 @@ export function parseEdmx(xmlText) {
     while ((ecMatch = ecRegex.exec(body)) !== null) {
       const ecBody = ecMatch[2];
 
-      const esRegex = /<(?:\w+:)?EntitySet\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:\w+:)?EntitySet>)/gi;
+      const esRegex = /<(?:\w+:)?EntitySet\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?EntitySet>)/gi;
       let esMatch;
       while ((esMatch = esRegex.exec(ecBody)) !== null) {
         const esa = parseXmlAttributes(esMatch[1]);
+        const esAnn = extractXmlAnnotations(esa, esMatch[2] || '');
         entitySets.push({
           name: esa.Name,
           entityType: esa.EntityType,
+          label: esAnn.label,
+          heading: esAnn.heading,
+          quickInfo: esAnn.quickInfo,
+          documentation: esAnn.documentation,
           creatable: esa['sap:creatable'] || null,
           updatable: esa['sap:updatable'] || null,
           deletable: esa['sap:deletable'] || null
@@ -968,12 +1246,15 @@ function buildEdmxOutline(parsedEdmx, rawBytes, url, resMeta) {
     entitySetCount: parsedEdmx.entitySets.length,
     entitySets: parsedEdmx.entitySets.slice(0, 20).map((es) => ({
       name: es.name,
-      entityType: es.entityType
+      entityType: es.entityType,
+      ...(es.label ? { label: es.label } : {})
     })),
     entityTypeCount: parsedEdmx.entityTypes.length,
     entityTypes: parsedEdmx.entityTypes.slice(0, 20).map((et) => ({
       name: et.name,
       fullName: et.fullName,
+      ...(et.label ? { label: et.label } : {}),
+      ...(et.documentation ? { documentation: et.documentation.slice(0, 100) } : {}),
       keys: et.keys,
       propertyCount: et.properties.length,
       navigationPropertyCount: et.navigationProperties.length
@@ -981,6 +1262,7 @@ function buildEdmxOutline(parsedEdmx, rawBytes, url, resMeta) {
     complexTypeCount: parsedEdmx.complexTypes.length,
     complexTypes: parsedEdmx.complexTypes.slice(0, 20).map((ct) => ({
       name: ct.name,
+      ...(ct.label ? { label: ct.label } : {}),
       propertyCount: ct.properties.length
     })),
     actionOrFunctionCount: parsedEdmx.actionsAndFunctions.length,
@@ -1087,8 +1369,46 @@ function collectRefs(node, spec, resolved, depth = 0, maxDepth = 4) {
   }
 }
 
+function extractOpenApiSchemaSearchText(schemaOrOp, spec, seenRefs = new Set(), depth = 0) {
+  if (!schemaOrOp || typeof schemaOrOp !== 'object' || depth > 2) return [];
+  const pieces = [];
+  if (typeof schemaOrOp.$ref === 'string' && schemaOrOp.$ref.startsWith('#/')) {
+    if (seenRefs.has(schemaOrOp.$ref)) return pieces;
+    seenRefs.add(schemaOrOp.$ref);
+    const parts = schemaOrOp.$ref.slice(2).split('/').map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+    let target = spec;
+    for (const part of parts) {
+      target = target && typeof target === 'object' ? target[part] : undefined;
+    }
+    if (target) pieces.push(...extractOpenApiSchemaSearchText(target, spec, seenRefs, depth + 1));
+    return pieces;
+  }
+  if (schemaOrOp.title) pieces.push(schemaOrOp.title);
+  if (schemaOrOp.description) pieces.push(String(schemaOrOp.description).slice(0, 200));
+  if (schemaOrOp['x-sap-shortText']) pieces.push(schemaOrOp['x-sap-shortText']);
+  if (schemaOrOp.properties && typeof schemaOrOp.properties === 'object') {
+    for (const [propName, propVal] of Object.entries(schemaOrOp.properties).slice(0, 50)) {
+      pieces.push(propName);
+      if (propVal?.title) pieces.push(propVal.title);
+      if (propVal?.description) pieces.push(String(propVal.description).slice(0, 120));
+    }
+  }
+  if (schemaOrOp.items) {
+    pieces.push(...extractOpenApiSchemaSearchText(schemaOrOp.items, spec, seenRefs, depth + 1));
+  }
+  for (const key of ['allOf', 'oneOf', 'anyOf']) {
+    if (Array.isArray(schemaOrOp[key])) {
+      for (const sub of schemaOrOp[key].slice(0, 4)) {
+        pieces.push(...extractOpenApiSchemaSearchText(sub, spec, seenRefs, depth + 1));
+      }
+    }
+  }
+  return pieces;
+}
+
 /**
  * Step 3a: Precision slice a single OpenAPI endpoint + recursively resolved $ref schemas.
+ * Supports exact path lookup plus semantic/synonym ranked fallback when plain-English terms miss literal paths.
  */
 export async function sliceOpenApiEndpoint({ url, path: targetPath, method = 'GET' } = {}, options = {}) {
   const cleanPath = String(targetPath || '').trim();
@@ -1112,38 +1432,115 @@ export async function sliceOpenApiEndpoint({ url, path: targetPath, method = 'GE
 
   const spec = safeJsonParse(res.text);
   const paths = spec?.paths || {};
-  let matchedPath = Object.keys(paths).find((p) => p === cleanPath) ||
+  const httpMethods = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
+  let matchedPath =
+    Object.keys(paths).find((p) => p === cleanPath) ||
     Object.keys(paths).find((p) => p.toLowerCase() === cleanPath.toLowerCase());
+  let effectiveMethod = cleanMethod;
+  let fuzzyMatched = false;
+  let matchReason = null;
+  let candidatePaths = [];
 
   if (!matchedPath) {
-    const suggestions = Object.keys(paths)
-      .filter((p) => p.toLowerCase().includes(cleanPath.toLowerCase()))
-      .slice(0, 15);
-    return {
-      ok: false,
-      found: false,
-      sourceUrl: res.url,
-      requestedPath: cleanPath,
-      requestedMethod: cleanMethod.toUpperCase(),
-      message: `Path "${cleanPath}" not found in OpenAPI spec.`,
-      candidatePaths: suggestions
-    };
+    const queryInfo = expandSapQueryTerms(cleanPath);
+    const scoredCandidates = [];
+
+    for (const [pathKey, pathItem] of Object.entries(paths)) {
+      if (!pathItem || typeof pathItem !== 'object') continue;
+      for (const [mKey, op] of Object.entries(pathItem)) {
+        const mLower = mKey.toLowerCase();
+        if (!httpMethods.has(mLower) || !op || typeof op !== 'object') continue;
+
+        let score = scoreFieldText(pathKey, queryInfo, {
+          exactWeight: 60,
+          tokenWeight: 24,
+          synonymWeight: 38,
+          subTokenWeight: 12
+        });
+        score += scoreFieldText(
+          `${op.summary || ''} ${op.operationId || ''} ${(op.tags || []).join(' ')} ${(op.description || '').slice(0, 240)}`,
+          queryInfo,
+          { exactWeight: 40, tokenWeight: 18, synonymWeight: 28, subTokenWeight: 8 }
+        );
+
+        const schemaHints = [];
+        for (const param of op.parameters || []) {
+          if (param?.name) schemaHints.push(param.name);
+          if (param?.description) schemaHints.push(String(param.description).slice(0, 100));
+        }
+        if (op.requestBody?.content) {
+          for (const media of Object.values(op.requestBody.content).slice(0, 2)) {
+            if (media?.schema) schemaHints.push(...extractOpenApiSchemaSearchText(media.schema, spec));
+          }
+        }
+        for (const resp of Object.values(op.responses || {}).slice(0, 2)) {
+          if (resp?.content) {
+            for (const media of Object.values(resp.content).slice(0, 2)) {
+              if (media?.schema) schemaHints.push(...extractOpenApiSchemaSearchText(media.schema, spec));
+            }
+          } else if (resp?.schema) {
+            schemaHints.push(...extractOpenApiSchemaSearchText(resp.schema, spec));
+          }
+        }
+
+        const uniqueSchemaText = Array.from(new Set(schemaHints)).join(' ').slice(0, 2500);
+        if (uniqueSchemaText) {
+          score += scoreFieldText(uniqueSchemaText, queryInfo, {
+            exactWeight: 30,
+            tokenWeight: 14,
+            synonymWeight: 24,
+            subTokenWeight: 6
+          });
+        }
+
+        if (score > 0 && mLower === cleanMethod) {
+          score += 12;
+        }
+        scoredCandidates.push({
+          method: mLower.toUpperCase(),
+          path: pathKey,
+          summary: op.summary || op.operationId || '',
+          score
+        });
+      }
+    }
+
+    scoredCandidates.sort((a, b) => b.score - a.score || a.path.length - b.path.length);
+    const positive = scoredCandidates.filter((c) => c.score > 0);
+    candidatePaths = (positive.length > 0 ? positive : scoredCandidates).slice(0, 10);
+
+    if (positive.length > 0) {
+      matchedPath = positive[0].path;
+      const pathObj = paths[matchedPath] || {};
+      effectiveMethod = pathObj[cleanMethod] ? cleanMethod : positive[0].method.toLowerCase();
+      fuzzyMatched = true;
+      matchReason = `Semantic/synonym match for "${cleanPath}" -> ${effectiveMethod.toUpperCase()} ${matchedPath}`;
+    } else {
+      return {
+        ok: false,
+        found: false,
+        sourceUrl: res.url,
+        requestedPath: cleanPath,
+        requestedMethod: cleanMethod.toUpperCase(),
+        message: `Path "${cleanPath}" not found in OpenAPI spec.`,
+        candidatePaths
+      };
+    }
   }
 
   const pathItem = paths[matchedPath];
-  const operation = pathItem[cleanMethod];
+  const operation = pathItem[effectiveMethod];
   if (!operation) {
-    const availableMethods = Object.keys(pathItem).filter((k) =>
-      ['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(k.toLowerCase())
-    );
+    const availableMethods = Object.keys(pathItem).filter((k) => httpMethods.has(k.toLowerCase()));
     return {
       ok: false,
       found: false,
       sourceUrl: res.url,
       requestedPath: matchedPath,
-      requestedMethod: cleanMethod.toUpperCase(),
-      message: `Method ${cleanMethod.toUpperCase()} is not defined on "${matchedPath}".`,
-      availableMethods: availableMethods.map((m) => m.toUpperCase())
+      requestedMethod: effectiveMethod.toUpperCase(),
+      message: `Method ${effectiveMethod.toUpperCase()} is not defined on "${matchedPath}".`,
+      availableMethods: availableMethods.map((m) => m.toUpperCase()),
+      candidatePaths
     };
   }
 
@@ -1165,6 +1562,8 @@ export async function sliceOpenApiEndpoint({ url, path: targetPath, method = 'GE
   const payload = {
     ok: true,
     found: true,
+    fuzzyMatched,
+    ...(fuzzyMatched ? { requestedPath: cleanPath, matchReason, candidatePaths } : {}),
     specType: 'openapi-endpoint-slice',
     sourceUrl: res.url,
     cacheHit: res.cacheHit,
@@ -1172,7 +1571,7 @@ export async function sliceOpenApiEndpoint({ url, path: targetPath, method = 'GE
     apiTitle: spec.info?.title || '',
     apiVersion: spec.info?.version || '',
     servers: spec.servers || (spec.host ? [{ url: `https://${spec.host}${spec.basePath || ''}` }] : []),
-    method: cleanMethod.toUpperCase(),
+    method: effectiveMethod.toUpperCase(),
     path: matchedPath,
     operation: sliceOperation,
     resolvedSchemas
@@ -1211,22 +1610,50 @@ export async function sliceOpenApiSchema({ url, schemaName } = {}, options = {})
 
   const spec = safeJsonParse(res.text);
   const schemas = spec?.components?.schemas || spec?.definitions || {};
-  const matchedName =
+  let matchedName =
     Object.keys(schemas).find((k) => k === cleanName) ||
     Object.keys(schemas).find((k) => k.toLowerCase() === cleanName.toLowerCase());
+  let fuzzyMatched = false;
+  let candidateSchemas = [];
 
   if (!matchedName) {
-    const candidates = Object.keys(schemas)
-      .filter((k) => k.toLowerCase().includes(cleanName.toLowerCase()))
-      .slice(0, 15);
-    return {
-      ok: false,
-      found: false,
-      sourceUrl: res.url,
-      requestedSchema: cleanName,
-      candidateSchemas: candidates,
-      message: `Schema "${cleanName}" not found.`
-    };
+    const queryInfo = expandSapQueryTerms(cleanName);
+    const scored = Object.entries(schemas).map(([name, schemaObj]) => {
+      let score = scoreFieldText(name, queryInfo, {
+        exactWeight: 60,
+        tokenWeight: 24,
+        synonymWeight: 38,
+        subTokenWeight: 12
+      });
+      const schemaText = extractOpenApiSchemaSearchText(schemaObj, spec).join(' ').slice(0, 2000);
+      if (schemaText) {
+        score += scoreFieldText(schemaText, queryInfo, {
+          exactWeight: 35,
+          tokenWeight: 16,
+          synonymWeight: 26,
+          subTokenWeight: 8
+        });
+      }
+      return { name, title: schemaObj?.title || '', score };
+    });
+
+    scored.sort((a, b) => b.score - a.score || a.name.length - b.name.length);
+    const positive = scored.filter((s) => s.score > 0);
+    candidateSchemas = (positive.length > 0 ? positive : scored).slice(0, 10);
+
+    if (positive.length > 0) {
+      matchedName = positive[0].name;
+      fuzzyMatched = true;
+    } else {
+      return {
+        ok: false,
+        found: false,
+        sourceUrl: res.url,
+        requestedSchema: cleanName,
+        candidateSchemas: candidateSchemas.map((c) => c.name),
+        message: `Schema "${cleanName}" not found.`
+      };
+    }
   }
 
   const targetSchema = schemas[matchedName];
@@ -1236,6 +1663,8 @@ export async function sliceOpenApiSchema({ url, schemaName } = {}, options = {})
   const payload = {
     ok: true,
     found: true,
+    fuzzyMatched,
+    ...(fuzzyMatched ? { requestedSchema: cleanName, candidateSchemas } : {}),
     specType: 'openapi-schema-slice',
     sourceUrl: res.url,
     cacheHit: res.cacheHit,
@@ -1258,7 +1687,11 @@ function formatCompactProperty(p) {
   const rawType = String(p.type || 'String').replace(/^Edm\./i, '');
   const typeWithLen = p.maxLength ? `${rawType}(${p.maxLength})` : rawType;
   const nonNullMark = p.nullable === false ? '!' : '';
-  return `${p.name}:${typeWithLen}${nonNullMark}`;
+  const rawHint = p.label || p.heading || p.quickInfo || '';
+  const cleanHint = rawHint ? String(rawHint).replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+  const hintSuffix =
+    cleanHint && cleanHint.toLowerCase() !== String(p.name || '').toLowerCase() ? ` [${cleanHint}]` : '';
+  return `${p.name}:${typeWithLen}${nonNullMark}${hintSuffix}`;
 }
 
 /**
@@ -1278,17 +1711,21 @@ export function compactEdmxEntityType(xmlSnippet) {
   }
 
   const properties = [];
-  const propRegex = /<(?:\w+:)?Property\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:\w+:)?Property>)/gi;
+  const propRegex = /<(?:\w+:)?Property\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?Property>)/gi;
   let propMatch;
   while ((propMatch = propRegex.exec(snippet)) !== null && properties.length < 60) {
     const pa = parseXmlAttributes(propMatch[1]);
     if (pa.Name) {
+      const pAnn = extractXmlAnnotations(pa, propMatch[2] || '');
       properties.push(
         formatCompactProperty({
           name: pa.Name,
           type: pa.Type,
           maxLength: pa.MaxLength || null,
-          nullable: pa.Nullable !== 'false'
+          nullable: pa.Nullable !== 'false',
+          label: pAnn.label,
+          heading: pAnn.heading,
+          quickInfo: pAnn.quickInfo
         })
       );
     }
@@ -1305,45 +1742,131 @@ export function compactEdmxEntityType(xmlSnippet) {
   return { keys, properties, navigationProperties };
 }
 
-function buildCompactSchemaFromEntity(entityOrComplex) {
+function buildCompactSchemaFromEntity(entityOrComplex, prioritizedPropNames = []) {
   if (!entityOrComplex) return null;
-  return {
+  const allProps = entityOrComplex.properties || [];
+  const keySet = new Set(entityOrComplex.keys || []);
+  const prioritySet = new Set(prioritizedPropNames);
+
+  // Always preserve keys and query-matched properties at the front before capping at 60
+  const orderedProps = [
+    ...allProps.filter((p) => prioritySet.has(p.name) || keySet.has(p.name)),
+    ...allProps.filter((p) => !prioritySet.has(p.name) && !keySet.has(p.name))
+  ];
+
+  const compact = {
     name: entityOrComplex.name,
     fullName: entityOrComplex.fullName || entityOrComplex.name,
+    ...(entityOrComplex.label ? { label: entityOrComplex.label } : {}),
+    ...(entityOrComplex.documentation ? { documentation: entityOrComplex.documentation.slice(0, 140) } : {}),
     keys: entityOrComplex.keys || [],
-    properties: (entityOrComplex.properties || []).slice(0, 60).map(formatCompactProperty),
+    properties: orderedProps.slice(0, 60).map(formatCompactProperty),
+    ...(allProps.length > 60 ? { totalProperties: allProps.length, propertiesTruncated: true } : {}),
     navigationProperties: (entityOrComplex.navigationProperties || []).slice(0, 25).map((n) => n.name)
   };
+  return compact;
 }
 
-/**
- * Step 3c: Precision slice an EntityType, ComplexType, EntitySet, or Action/Function from an OData EDMX ($metadata) document.
- */
-export async function sliceEdmxEntity({ url, entityName } = {}, options = {}) {
-  const cleanName = String(entityName || '').trim();
-  if (!cleanName) {
-    throw new Error('sliceEdmxEntity requires a non-empty "entityName".');
+function scoreEdmxEntityCandidate(candidate, queryInfo, relatedSets = []) {
+  let score = 0;
+  const reasons = [];
+
+  const nameScore = scoreFieldText(candidate.name || '', queryInfo, {
+    exactWeight: 70,
+    tokenWeight: 30,
+    synonymWeight: 48,
+    subTokenWeight: 14
+  });
+  if (nameScore > 0) {
+    score += nameScore;
+    reasons.push(`name:${candidate.name}`);
   }
 
-  const res = await fetchOfficialSap(url, { ...options, accept: 'application/xml, text/xml' });
-  if (res.requiresAuth) {
-    return {
-      ok: false,
-      requiresAuth: true,
-      url: res.url,
-      message: 'Authentication (SAP_API_HUB_KEY) is required to download this EDMX spec from api.sap.com.'
-    };
-  }
-  if (!res.ok) {
-    throw new Error(`Failed to fetch EDMX from "${url}" (HTTP ${res.status}).`);
+  const labelText = [candidate.label, candidate.heading, candidate.quickInfo, candidate.documentation]
+    .filter(Boolean)
+    .join(' ');
+  if (labelText) {
+    const lblScore = scoreFieldText(labelText, queryInfo, {
+      exactWeight: 55,
+      tokenWeight: 26,
+      synonymWeight: 38,
+      subTokenWeight: 12
+    });
+    if (lblScore > 0) {
+      score += lblScore;
+      reasons.push(`label:"${(candidate.label || candidate.documentation || '').slice(0, 50)}"`);
+    }
   }
 
-  const parsed = parseEdmx(res.text);
+  for (const es of relatedSets) {
+    const esText = `${es.name || ''} ${es.label || ''} ${es.documentation || ''}`.trim();
+    const esScore = scoreFieldText(esText, queryInfo, {
+      exactWeight: 55,
+      tokenWeight: 24,
+      synonymWeight: 36,
+      subTokenWeight: 10
+    });
+    if (esScore > 0) {
+      score += Math.round(esScore * 0.8);
+      reasons.push(`entitySet:${es.name}`);
+    }
+  }
+
+  const matchedProperties = [];
+  let propBoostTotal = 0;
+  for (const prop of candidate.properties || []) {
+    const pNameScore = scoreFieldText(prop.name || '', queryInfo, {
+      exactWeight: 50,
+      tokenWeight: 22,
+      synonymWeight: 40,
+      subTokenWeight: 10
+    });
+    const pAnnText = [prop.label, prop.heading, prop.quickInfo, prop.documentation].filter(Boolean).join(' ');
+    const pAnnScore = pAnnText
+      ? scoreFieldText(pAnnText, queryInfo, {
+          exactWeight: 48,
+          tokenWeight: 24,
+          synonymWeight: 36,
+          subTokenWeight: 10
+        })
+      : 0;
+    const bestPropScore = pNameScore + pAnnScore;
+    if (bestPropScore > 0) {
+      matchedProperties.push({
+        name: prop.name,
+        formatted: formatCompactProperty(prop),
+        score: bestPropScore
+      });
+      propBoostTotal += Math.min(bestPropScore, 65);
+    }
+  }
+
+  matchedProperties.sort((a, b) => b.score - a.score);
+  score += Math.min(propBoostTotal, 180);
+
+  for (const nav of candidate.navigationProperties || []) {
+    const nScore = scoreFieldText(`${nav.name || ''} ${nav.label || ''}`, queryInfo, {
+      exactWeight: 35,
+      tokenWeight: 16,
+      synonymWeight: 24,
+      subTokenWeight: 8
+    });
+    if (nScore > 0) score += Math.min(nScore, 30);
+  }
+
+  if (matchedProperties.length > 0) {
+    reasons.push(`properties:[${matchedProperties.slice(0, 3).map((m) => m.formatted).join(', ')}]`);
+  }
+
+  return { score, matchedProperties, reasons };
+}
+
+function buildEdmxSliceFromParsed(parsed, cleanName, meta = {}) {
   const targetLower = cleanName.toLowerCase();
   const shortLower = targetLower.includes('.') ? targetLower.split('.').pop() : targetLower;
 
-  // Match EntitySet first if passed an EntitySet name (e.g. A_BusinessPartner or APIContent.APIs)
-  const matchedEntitySet = parsed.entitySets.find(
+  // Step 1: Exact name / EntitySet match (fast path)
+  let matchedEntitySet = parsed.entitySets.find(
     (es) => es.name.toLowerCase() === targetLower || es.name.toLowerCase() === shortLower
   );
 
@@ -1352,42 +1875,144 @@ export async function sliceEdmxEntity({ url, entityName } = {}, options = {}) {
     entityTypeLookup = matchedEntitySet.entityType.split('.').pop().toLowerCase();
   }
 
-  const matchedEntityType = parsed.entityTypes.find(
+  let matchedEntityType = parsed.entityTypes.find(
     (et) =>
       et.name.toLowerCase() === entityTypeLookup ||
       et.fullName.toLowerCase() === targetLower ||
       et.name.toLowerCase() === shortLower
   );
 
-  const matchedComplexType = !matchedEntityType
+  let matchedComplexType = !matchedEntityType
     ? parsed.complexTypes.find(
         (ct) => ct.name.toLowerCase() === shortLower || ct.fullName.toLowerCase() === targetLower
       )
     : null;
 
-  const matchedAction =
+  let matchedAction =
     !matchedEntityType && !matchedComplexType
       ? parsed.actionsAndFunctions.find((af) => af.name.toLowerCase() === shortLower)
       : null;
 
-  if (!matchedEntityType && !matchedComplexType && !matchedAction) {
-    const candidateEntities = [
-      ...parsed.entityTypes.map((e) => e.name),
-      ...parsed.entitySets.map((e) => e.name),
-      ...parsed.complexTypes.map((c) => c.name)
-    ]
-      .filter((name) => name.toLowerCase().includes(shortLower))
-      .slice(0, 20);
+  let fuzzyMatched = false;
+  let matchReason = null;
+  let matchedProperties = [];
+  let candidateMatches = [];
+  let secondaryMatch = null;
 
-    return {
-      ok: false,
-      found: false,
-      specType: 'edmx-entity-slice',
-      sourceUrl: res.url,
-      requestedEntity: cleanName,
-      candidateMatches: candidateEntities,
-      message: `No EntityType, EntitySet, ComplexType, or Action matching "${cleanName}" was found in EDMX.`
-    };
+  // Step 2: Semantic / SAP label / synonym ranked candidate fallback on literal miss
+  if (!matchedEntityType && !matchedComplexType && !matchedAction) {
+    const queryInfo = expandSapQueryTerms(cleanName);
+    const ranked = [];
+
+    for (const et of parsed.entityTypes) {
+      const relSets = parsed.entitySets.filter(
+        (es) => es.entityType === et.fullName || es.entityType.endsWith(`.${et.name}`)
+      );
+      const evalRes = scoreEdmxEntityCandidate(et, queryInfo, relSets);
+      ranked.push({
+        kind: 'EntityType',
+        name: et.name,
+        entitySet: relSets[0]?.name || null,
+        label: et.label || relSets[0]?.label || null,
+        score: evalRes.score + (evalRes.score > 0 ? 8 : 0),
+        matchedProperties: evalRes.matchedProperties,
+        reasons: evalRes.reasons,
+        ref: et,
+        relSets
+      });
+    }
+
+    for (const ct of parsed.complexTypes) {
+      const evalRes = scoreEdmxEntityCandidate(ct, queryInfo, []);
+      ranked.push({
+        kind: 'ComplexType',
+        name: ct.name,
+        entitySet: null,
+        label: ct.label || null,
+        score: evalRes.score,
+        matchedProperties: evalRes.matchedProperties,
+        reasons: evalRes.reasons,
+        ref: ct,
+        relSets: []
+      });
+    }
+
+    for (const af of parsed.actionsAndFunctions) {
+      const afScore = scoreFieldText(`${af.name} ${af.entitySet || ''}`, queryInfo, {
+        exactWeight: 55,
+        tokenWeight: 22,
+        synonymWeight: 32,
+        subTokenWeight: 10
+      });
+      ranked.push({
+        kind: af.kind || 'FunctionImport',
+        name: af.name,
+        entitySet: af.entitySet || null,
+        label: null,
+        score: afScore,
+        matchedProperties: [],
+        reasons: afScore > 0 ? [`action:${af.name}`] : [],
+        ref: af,
+        relSets: []
+      });
+    }
+
+    ranked.sort((a, b) => b.score - a.score || a.name.length - b.name.length);
+    const positive = ranked.filter((r) => r.score > 0);
+
+    candidateMatches = (positive.length > 0 ? positive : ranked).slice(0, 8).map((c) => ({
+      name: c.name,
+      kind: c.kind,
+      entitySet: c.entitySet,
+      ...(c.label ? { label: c.label } : {}),
+      score: c.score,
+      ...(c.matchedProperties.length > 0
+        ? { matchedProperties: c.matchedProperties.slice(0, 5).map((m) => m.formatted) }
+        : {})
+    }));
+
+    if (positive.length === 0) {
+      return {
+        ok: false,
+        found: false,
+        specType: 'edmx-entity-slice',
+        sourceUrl: meta.sourceUrl || '',
+        requestedEntity: cleanName,
+        candidateMatches,
+        message: `No EntityType, EntitySet, ComplexType, or Action matching "${cleanName}" was found in EDMX.`
+      };
+    }
+
+    const winner = positive[0];
+    fuzzyMatched = true;
+    matchedProperties = winner.matchedProperties.map((m) => m.formatted);
+    matchReason = `Matched ${winner.kind} "${winner.name}" via ${winner.reasons.join('; ') || 'semantic score'}`;
+
+    if (winner.kind === 'EntityType') {
+      matchedEntityType = winner.ref;
+      matchedEntitySet = winner.relSets[0] || null;
+    } else if (winner.kind === 'ComplexType') {
+      matchedComplexType = winner.ref;
+    } else {
+      matchedAction = winner.ref;
+    }
+
+    // Automatically include compact schema for 2nd highest-scoring candidate when strongly relevant
+    if (positive.length > 1 && positive[1].score >= Math.max(15, Math.floor(winner.score * 0.45))) {
+      const runnerUp = positive[1];
+      if (runnerUp.kind === 'EntityType' || runnerUp.kind === 'ComplexType') {
+        secondaryMatch = {
+          kind: runnerUp.kind,
+          entitySet: runnerUp.entitySet,
+          score: runnerUp.score,
+          matchedProperties: runnerUp.matchedProperties.slice(0, 5).map((m) => m.formatted),
+          compactSchema: buildCompactSchemaFromEntity(
+            runnerUp.ref,
+            runnerUp.matchedProperties.map((m) => m.name)
+          )
+        };
+      }
+    }
   }
 
   // Gather referenced ComplexTypes & Associations for rich context
@@ -1424,29 +2049,85 @@ export async function sliceEdmxEntity({ url, entityName } = {}, options = {}) {
       ? [matchedEntitySet]
       : [];
 
-  const payload = {
+  const prioritizedPropNames = matchedProperties.map((formatted) => formatted.split(':')[0]);
+
+  return {
     ok: true,
     found: true,
+    fuzzyMatched,
+    ...(fuzzyMatched
+      ? {
+          requestedEntity: cleanName,
+          matchReason,
+          matchedProperties: matchedProperties.slice(0, 10),
+          candidateMatches,
+          ...(secondaryMatch ? { secondaryMatch } : {})
+        }
+      : {}),
     specType: 'edmx-entity-slice',
-    sourceUrl: res.url,
-    cacheHit: res.cacheHit,
-    fetchedAt: res.fetchedAt,
+    sourceUrl: meta.sourceUrl || '',
+    cacheHit: Boolean(meta.cacheHit),
+    fetchedAt: meta.fetchedAt || null,
     entitySet: matchedEntitySet || relatedEntitySets[0] || null,
     relatedEntitySets,
-    compactSchema: buildCompactSchemaFromEntity(matchedEntityType || matchedComplexType),
+    compactSchema: buildCompactSchemaFromEntity(matchedEntityType || matchedComplexType, prioritizedPropNames),
     entityType: matchedEntityType || null,
     complexType: matchedComplexType || null,
     actionOrFunction: matchedAction || null,
     referencedComplexTypes,
     referencedAssociations
   };
+}
 
-  const sliceBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
-  payload.stats = {
-    rawBytes: res.byteLength,
-    sliceBytes,
-    reductionPercent: res.byteLength > 0 ? Number((((res.byteLength - sliceBytes) / res.byteLength) * 100).toFixed(1)) : 0
-  };
+/**
+ * Pure helper for slicing a parsed/raw EDMX XML string by exact or plain-English/label query.
+ */
+export function sliceEdmxFromXml(xmlText, entityName, meta = {}) {
+  const cleanName = String(entityName || '').trim();
+  if (!cleanName) {
+    throw new Error('sliceEdmxFromXml requires a non-empty "entityName".');
+  }
+  const parsed = parseEdmx(String(xmlText || ''));
+  return buildEdmxSliceFromParsed(parsed, cleanName, meta);
+}
+
+/**
+ * Step 3c: Precision slice an EntityType, ComplexType, EntitySet, or Action/Function from an OData EDMX ($metadata) document.
+ */
+export async function sliceEdmxEntity({ url, entityName } = {}, options = {}) {
+  const cleanName = String(entityName || '').trim();
+  if (!cleanName) {
+    throw new Error('sliceEdmxEntity requires a non-empty "entityName".');
+  }
+
+  const res = await fetchOfficialSap(url, { ...options, accept: 'application/xml, text/xml' });
+  if (res.requiresAuth) {
+    return {
+      ok: false,
+      requiresAuth: true,
+      url: res.url,
+      message: 'Authentication (SAP_API_HUB_KEY) is required to download this EDMX spec from api.sap.com.'
+    };
+  }
+  if (!res.ok) {
+    throw new Error(`Failed to fetch EDMX from "${url}" (HTTP ${res.status}).`);
+  }
+
+  const parsed = parseEdmx(res.text);
+  const payload = buildEdmxSliceFromParsed(parsed, cleanName, {
+    sourceUrl: res.url,
+    cacheHit: res.cacheHit,
+    fetchedAt: res.fetchedAt
+  });
+
+  if (payload.ok) {
+    const sliceBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+    payload.stats = {
+      rawBytes: res.byteLength,
+      sliceBytes,
+      reductionPercent: res.byteLength > 0 ? Number((((res.byteLength - sliceBytes) / res.byteLength) * 100).toFixed(1)) : 0
+    };
+  }
   return payload;
 }
 
@@ -2326,6 +3007,505 @@ export function buildCodingSpecFromEvidence(toolEvidence = []) {
 }
 
 // ---------------------------------------------------------------------------
+// Wirepack Python Contract Generator (Deterministic FieldContract + DecisionSpec)
+// ---------------------------------------------------------------------------
+
+const SAP_PADDED_ID_NAMES = new Set([
+  'salesorder',
+  'salesorderitem',
+  'soldtoparty',
+  'shiptoparty',
+  'billtoparty',
+  'payerparty',
+  'customer',
+  'supplier',
+  'vendor',
+  'businesspartner',
+  'invoicingparty',
+  'material',
+  'product',
+  'billingdocument',
+  'purchaseorder',
+  'purchaseorderitem',
+  'deliverydocument',
+  'companycode',
+  'plant',
+  'storagelocation',
+  'costcenter',
+  'profitcenter',
+  'glaccount',
+  'fiscalyear',
+  'accountingdocument',
+  'controllingarea',
+  'salesorganization',
+  'purchasingorganization',
+  'distributionchannel',
+  'division'
+]);
+
+const SAP_ID_SUFFIX_RE =
+  /(?:Order|Party|Customer|Supplier|Vendor|Partner|Material|Product|Document|CompanyCode|Plant|Account|Number|Code|ID)$/i;
+
+const SAP_DECIMAL_NAME_RE =
+  /(?:Amount|NetAmount|GrossAmount|TaxAmount|Price|Cost|Value|Quantity|Qty|Rate|Discount|Weight|Volume)$/i;
+
+function parseCompactPropertySpec(rawLine) {
+  const line = String(rawLine || '').trim();
+  if (!line) return null;
+  // Matches e.g. "SoldToParty:String(10)! [Sold-to Party]" or "TotalNetAmount:Decimal(15,2)"
+  const match = line.match(/^([A-Za-z0-9_.-]+)\s*:\s*([A-Za-z0-9_.]+)(?:\(([^)]+)\))?(!?)(?:\s+\[([^\]]+)\])?$/);
+  if (!match) {
+    return { name: line.split(':')[0].trim(), type: 'Edm.String', nullable: true, maxLength: null, scale: null, label: null };
+  }
+  const [, name, rawType, lenOrPrec, bang, label] = match;
+  let maxLength = null;
+  let precision = null;
+  let scale = null;
+  if (lenOrPrec) {
+    const parts = lenOrPrec.split(',').map((s) => Number(s.trim()));
+    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+      precision = parts[0];
+      scale = parts[1];
+    } else if (parts.length === 1 && Number.isFinite(parts[0])) {
+      maxLength = parts[0];
+    }
+  }
+  const fullType = rawType.startsWith('Edm.') || rawType.includes('.') ? rawType : `Edm.${rawType}`;
+  return {
+    name,
+    type: fullType,
+    nullable: bang !== '!',
+    maxLength,
+    precision,
+    scale,
+    label: label || null
+  };
+}
+
+function normalizePropertyEntry(rawProp, { isKey = false, requiredOverride = false } = {}) {
+  if (!rawProp) return null;
+  const parsed = typeof rawProp === 'string' ? parseCompactPropertySpec(rawProp) : rawProp;
+  if (!parsed || !parsed.name) return null;
+
+  const rawType = String(parsed.type || parsed.edmType || 'Edm.String');
+  const shortType = rawType.replace(/^Edm\./i, '');
+  const lowerType = shortType.toLowerCase();
+  const maxLenNum = parsed.maxLength !== null && parsed.maxLength !== undefined ? Number(parsed.maxLength) : null;
+  const maxLength = Number.isFinite(maxLenNum) && maxLenNum > 0 ? maxLenNum : null;
+  const scaleNum = parsed.scale !== null && parsed.scale !== undefined ? Number(parsed.scale) : null;
+  const parsedScale = Number.isFinite(scaleNum) && scaleNum >= 0 ? scaleNum : null;
+
+  const required = Boolean(isKey || parsed.nullable === false || parsed.required === true || requiredOverride);
+  const sapLabel = parsed.label || parsed.heading || parsed.quickInfo || null;
+  const nameLower = parsed.name.toLowerCase();
+
+  let kind = 'str';
+  let preserveLeadingZeros = false;
+  let int64Protected = false;
+  let numericType = null;
+  let scale = null;
+  let reason = 'Standard field';
+
+  if (lowerType === 'boolean' || lowerType === 'bool') {
+    kind = 'bool';
+    reason = 'SAP Boolean flag';
+  } else if (lowerType === 'int64' || (lowerType === 'integer' && parsed.format === 'int64')) {
+    kind = 'int';
+    int64Protected = true;
+    numericType = 'Int64';
+    reason = '64-bit integer protected against JS float precision loss';
+  } else if (lowerType === 'int16' || lowerType === 'int32' || lowerType === 'byte' || lowerType === 'sbyte' || lowerType === 'integer') {
+    kind = 'int';
+    numericType = 'Int';
+    reason = 'Exact integer property';
+  } else if (
+    lowerType === 'decimal' ||
+    lowerType === 'double' ||
+    lowerType === 'single' ||
+    lowerType === 'number' ||
+    parsed.format === 'decimal' ||
+    (lowerType === 'string' && parsed.format === 'decimal')
+  ) {
+    kind = lowerType === 'string' ? 'dec_str' : 'dec';
+    numericType = 'Decimal';
+    scale = parsedScale ?? 2;
+    reason = 'Exact Decimal contract for monetary/quantity precision';
+  } else if (
+    lowerType === 'string' &&
+    (SAP_PADDED_ID_NAMES.has(nameLower) ||
+      (SAP_ID_SUFFIX_RE.test(parsed.name) && (maxLength === null || maxLength <= 18)) ||
+      (isKey && (maxLength === null || maxLength <= 18)))
+  ) {
+    kind = 'str';
+    preserveLeadingZeros = true;
+    reason = `Zero-padded SAP identifier${maxLength ? ` (width ${maxLength})` : ''}`;
+  } else if (lowerType === 'string' && SAP_DECIMAL_NAME_RE.test(parsed.name)) {
+    kind = 'dec_str';
+    numericType = 'Decimal';
+    scale = parsedScale ?? 2;
+    reason = 'Decimal string representation preserved as exact Decimal';
+  } else if (lowerType.startsWith('date') || lowerType === 'time') {
+    kind = 'str';
+    reason = 'SAP temporal field preserved verbatim';
+  } else if (maxLength) {
+    reason = `Bounded string (maxLength=${maxLength})`;
+  }
+
+  return {
+    name: parsed.name,
+    kind,
+    sapType: rawType,
+    preserve_leading_zeros: preserveLeadingZeros,
+    max_length: maxLength,
+    numeric_type: numericType,
+    scale,
+    int64_protected: int64Protected,
+    required,
+    isKey: Boolean(isKey),
+    sapLabel,
+    reason
+  };
+}
+
+function collectOpenApiSchemaProperties(schemaObj, seen = new WeakSet(), depth = 0) {
+  const out = [];
+  if (!schemaObj || typeof schemaObj !== 'object' || depth > 2 || seen.has(schemaObj)) return out;
+  seen.add(schemaObj);
+  const reqSet = new Set(Array.isArray(schemaObj.required) ? schemaObj.required : []);
+  if (schemaObj.properties && typeof schemaObj.properties === 'object') {
+    for (const [propName, propDef] of Object.entries(schemaObj.properties)) {
+      if (!propDef || typeof propDef !== 'object') continue;
+      out.push({
+        name: propName,
+        type: propDef.type || 'string',
+        format: propDef.format || null,
+        maxLength: propDef.maxLength || null,
+        nullable: propDef.nullable !== undefined ? propDef.nullable : !reqSet.has(propName),
+        required: reqSet.has(propName),
+        label: propDef.title || (propDef.description ? String(propDef.description).slice(0, 60) : null)
+      });
+    }
+  }
+  for (const key of ['allOf', 'oneOf', 'anyOf']) {
+    if (Array.isArray(schemaObj[key])) {
+      for (const sub of schemaObj[key]) {
+        out.push(...collectOpenApiSchemaProperties(sub, seen, depth + 1));
+      }
+    }
+  }
+  return out;
+}
+
+function pyStr(value) {
+  return JSON.stringify(String(value ?? ''));
+}
+
+function pyList(items) {
+  return `[${items.map((item) => pyStr(item)).join(', ')}]`;
+}
+
+/**
+ * Generates a deterministic wirepack Python FieldContract + OutputKeyMap + DecisionSpec contract
+ * from live SAP tool evidence and codingSpec (zero LLM tokens required).
+ */
+export function buildWirepackContractFromEvidence(toolEvidence = [], codingSpec = null) {
+  const effectiveCodingSpec = codingSpec || buildCodingSpecFromEvidence(toolEvidence);
+  const propMap = new Map();
+  const keySet = new Set();
+  const queryMatchedSet = new Set();
+  let targetName = effectiveCodingSpec.apiName || effectiveCodingSpec.title || 'SAP_API_Entity';
+  let entityType = null;
+
+  const upsertProp = (normalized) => {
+    if (!normalized || !normalized.name) return;
+    const prev = propMap.get(normalized.name);
+    if (!prev) {
+      propMap.set(normalized.name, normalized);
+      return;
+    }
+    // Prefer richer typed definitions (e.g. EDMX/OpenAPI types) over Help-table string fallbacks
+    const prevIsFallback = prev.sapType === 'Edm.String' && !prev.max_length && !prev.numeric_type;
+    const nextIsRich = normalized.sapType !== 'Edm.String' || normalized.max_length || normalized.numeric_type;
+    propMap.set(normalized.name, {
+      ...(prevIsFallback && nextIsRich ? normalized : prev),
+      isKey: prev.isKey || normalized.isKey,
+      required: prev.required || normalized.required,
+      sapLabel: prev.sapLabel || normalized.sapLabel,
+      preserve_leading_zeros: prev.preserve_leading_zeros || normalized.preserve_leading_zeros
+    });
+  };
+
+  for (const item of toolEvidence || []) {
+    const toolName = item.tool || item.toolName;
+    const out = item.output || item.sliceData;
+    if (!out || typeof out !== 'object' || out.requiresAuth) continue;
+
+    if (toolName === 'slice_edmx_entity' && out.found) {
+      targetName = out.entitySet?.name || out.entityType?.name || out.complexType?.name || targetName;
+      entityType = out.entityType?.fullName || out.complexType?.fullName || out.entityType?.name || entityType;
+
+      for (const k of out.entityType?.keys || out.compactSchema?.keys || []) {
+        keySet.add(k);
+      }
+      for (const mp of out.matchedProperties || []) {
+        const mName = String(mp).split(':')[0].trim();
+        if (mName) queryMatchedSet.add(mName);
+      }
+
+      const rawEntityProps = out.entityType?.properties || out.complexType?.properties || [];
+      for (const p of rawEntityProps) {
+        upsertProp(normalizePropertyEntry(p, { isKey: keySet.has(p.name) }));
+      }
+      for (const cp of out.compactSchema?.properties || []) {
+        const parsed = parseCompactPropertySpec(cp);
+        if (parsed) upsertProp(normalizePropertyEntry(parsed, { isKey: keySet.has(parsed.name) }));
+      }
+    }
+
+    if (toolName === 'slice_openapi_endpoint' && out.found) {
+      targetName = `${out.method} ${out.path}`;
+      entityType = out.path;
+      for (const p of out.operation?.parameters || []) {
+        const pSchema = p.schema || p;
+        const norm = normalizePropertyEntry(
+          {
+            name: p.name,
+            type: pSchema.type || 'string',
+            format: pSchema.format || null,
+            maxLength: pSchema.maxLength || null,
+            nullable: !p.required,
+            required: Boolean(p.required),
+            label: p.description ? String(p.description).slice(0, 60) : null
+          },
+          { isKey: p.in === 'path', requiredOverride: Boolean(p.required) }
+        );
+        if (p.in === 'path' && norm) keySet.add(norm.name);
+        upsertProp(norm);
+      }
+      for (const schemaVal of Object.values(out.resolvedSchemas || {})) {
+        for (const propDef of collectOpenApiSchemaProperties(schemaVal)) {
+          upsertProp(normalizePropertyEntry(propDef, { isKey: keySet.has(propDef.name) }));
+        }
+      }
+    }
+
+    if (toolName === 'slice_openapi_schema' && out.found) {
+      targetName = out.schemaName || targetName;
+      entityType = out.schemaName || entityType;
+      for (const propDef of collectOpenApiSchemaProperties(out.schema)) {
+        upsertProp(normalizePropertyEntry(propDef));
+      }
+      for (const refSchema of Object.values(out.resolvedRefs || {})) {
+        for (const propDef of collectOpenApiSchemaProperties(refSchema)) {
+          upsertProp(normalizePropertyEntry(propDef));
+        }
+      }
+    }
+  }
+
+  // Merge CodingSpec entities (includes Help Portal Mandatory/Optional tables & compactSchema strings)
+  for (const ent of effectiveCodingSpec.entities || []) {
+    if (!entityType && (ent.entityType || ent.entitySet)) {
+      targetName = ent.entitySet || ent.entityType || targetName;
+      entityType = ent.entityType || ent.entitySet;
+    }
+    for (const k of ent.keys || []) keySet.add(k);
+    for (const cp of ent.properties || []) {
+      const parsed = parseCompactPropertySpec(cp);
+      if (parsed) upsertProp(normalizePropertyEntry(parsed, { isKey: keySet.has(parsed.name) }));
+    }
+    for (const mf of ent.mandatoryFields || []) {
+      upsertProp(normalizePropertyEntry({ name: mf, type: 'Edm.String', nullable: false }, { isKey: keySet.has(mf), requiredOverride: true }));
+    }
+    for (const ofield of ent.optionalFields || []) {
+      upsertProp(normalizePropertyEntry({ name: ofield, type: 'Edm.String', nullable: true }, { isKey: keySet.has(ofield) }));
+    }
+  }
+
+  const allEntries = Array.from(propMap.values());
+  // Order contracts: keys -> query-matched -> required/Decimal/padded IDs -> remaining (cap to 40 cleanly)
+  const prioritized = [
+    ...allEntries.filter((e) => e.isKey),
+    ...allEntries.filter((e) => !e.isKey && queryMatchedSet.has(e.name)),
+    ...allEntries.filter((e) => !e.isKey && !queryMatchedSet.has(e.name) && (e.required || e.numeric_type === 'Decimal' || e.preserve_leading_zeros)),
+    ...allEntries.filter((e) => !e.isKey && !queryMatchedSet.has(e.name) && !e.required && e.numeric_type !== 'Decimal' && !e.preserve_leading_zeros)
+  ].slice(0, 40);
+
+  const fieldContracts = {};
+  const focusFields = [];
+  const outputKeyMapPreview = {};
+
+  prioritized.forEach((entry, idx) => {
+    fieldContracts[entry.name] = entry;
+    outputKeyMapPreview[entry.name] = `k${idx + 1}`;
+    if (
+      (entry.isKey || entry.required || queryMatchedSet.has(entry.name) || entry.numeric_type === 'Decimal') &&
+      focusFields.length < 24
+    ) {
+      focusFields.push(entry.name);
+    }
+  });
+
+  if (focusFields.length === 0 && prioritized.length > 0) {
+    for (const e of prioritized.slice(0, 8)) focusFields.push(e.name);
+  }
+
+  const protocol = String(effectiveCodingSpec.protocol || 'ODATA').toUpperCase();
+  const stripOdata = protocol.startsWith('ODATA');
+  const completenessStatus = effectiveCodingSpec.completeness?.status === 'complete' ? 'complete' : 'partial';
+  const requiresApiHubKey = Boolean(effectiveCodingSpec.completeness?.requiresApiHubKey);
+  const keyFields = Array.from(keySet);
+  const requiredEvidence = Array.from(
+    new Set([...keyFields, ...prioritized.filter((e) => e.required).map((e) => e.name)])
+  ).slice(0, 10);
+  const decimalFields = prioritized.filter((e) => e.numeric_type === 'Decimal');
+
+  const comments = [
+    `# Auto-generated wirepack v0.2.1 contract for ${targetName}${entityType ? ` (${entityType})` : ''}`,
+    `# Protocol: ${protocol} | Completeness: ${completenessStatus} | Generated fields: ${prioritized.length}`
+  ];
+  if (completenessStatus === 'partial') {
+    const authHint = requiresApiHubKey
+      ? 'SAP_API_HUB_KEY is required to unlock full /$value EDMX/OpenAPI property types.'
+      : 'Slice an EDMX entity or OpenAPI endpoint to populate full typed field contracts.';
+    comments.push(`# WARNING (Partial Spec): ${authHint}`);
+  }
+
+  const fcLines = prioritized.map((entry) => {
+    const args = [`kind=${pyStr(entry.kind)}`];
+    if (entry.preserve_leading_zeros) args.push('leading_zeros=True');
+    if (entry.int64_protected) args.push('int64_protected=True');
+    if (entry.max_length) args.push(`fixed_width=${entry.max_length}`);
+    if (entry.scale !== null) args.push(`decimal_scale=${entry.scale}`);
+    const noteParts = [entry.sapType];
+    if (entry.sapLabel) noteParts.push(`SAP label: ${entry.sapLabel}`);
+    if (entry.required) noteParts.push('required');
+    if (entry.preserve_leading_zeros) noteParts.push('preserve_leading_zeros=True');
+    return `    ${pyStr(entry.name)}: FieldContract(${args.join(', ')}),  # ${noteParts.join(' | ')}`;
+  });
+
+  const ruleMetadataLines = prioritized.map((entry) => {
+    const parts = [
+      `"kind": ${pyStr(entry.kind)}`,
+      `"preserve_leading_zeros": ${entry.preserve_leading_zeros ? 'True' : 'False'}`,
+      `"max_length": ${entry.max_length ?? 'None'}`,
+      `"numeric_type": ${entry.numeric_type ? pyStr(entry.numeric_type) : 'None'}`,
+      `"scale": ${entry.scale ?? 'None'}`,
+      `"required": ${entry.required ? 'True' : 'False'}`,
+      `"is_key": ${entry.isKey ? 'True' : 'False'}`
+    ];
+    if (entry.sapLabel) parts.push(`"sap_label": ${pyStr(entry.sapLabel)}`);
+    return `    ${pyStr(entry.name)}: {${parts.join(', ')}},`;
+  });
+
+  const numRangeLines = decimalFields.slice(0, 6).map(
+    (df) => `        ${pyStr(df.name)}: NumRange(min_val=Decimal("0"), scale=${df.scale ?? 2}),`
+  );
+
+  const idFieldArg =
+    keyFields.length === 1
+      ? pyStr(keyFields[0])
+      : keyFields.length > 1
+        ? `(${keyFields.map((k) => pyStr(k)).join(', ')})`
+        : 'None';
+
+  const pythonLines = [
+    ...comments,
+    'from decimal import Decimal',
+    'from wirepack import DecisionSpec, DisclosurePolicy, FieldContract, NumRange, Run, build_key_map',
+    '',
+    `TARGET_ENTITY = ${pyStr(targetName)}`,
+    `STRIP_ODATA = ${stripOdata ? 'True' : 'False'}  # wirepack strips OData v2/v4 envelopes via strip_wire_clutter()`,
+    `FOCUS_FIELDS = ${pyList(focusFields)}`,
+    `KEY_FIELDS = ${pyList(keyFields)}`,
+    '',
+    'FIELD_CONTRACTS: dict[str, FieldContract] = {',
+    ...(fcLines.length > 0 ? fcLines : ['    # No typed properties sliced yet']),
+    '}',
+    '',
+    'SAP_CONTRACT_RULES = {',
+    ...(ruleMetadataLines.length > 0 ? ruleMetadataLines : []),
+    '}',
+    '',
+    'KEY_MAP = build_key_map(list(FIELD_CONTRACTS.keys()) or FOCUS_FIELDS or ["id"])',
+    '',
+    'DISCLOSURE_POLICY = DisclosurePolicy(',
+    '    deny_paths=("*.password", "*.card_token", "*.Authorization", "*.APIKey"),',
+    '    max_probe_fields=8,',
+    '    max_probe_bytes=8192,',
+    ')',
+    '',
+    ...(completenessStatus === 'complete'
+      ? [
+          'DECISION_SPEC = DecisionSpec(',
+          '    actions=("APPROVE", "REVIEW", "REJECT"),',
+          ...(numRangeLines.length > 0
+            ? ['    numbers={', ...numRangeLines, '    },']
+            : ['    numbers={},']),
+          '    required_evidence=(' +
+            (requiredEvidence.length > 0
+              ? requiredEvidence.map((r) => pyStr(r)).join(', ') + (requiredEvidence.length === 1 ? ',' : '')
+              : '') +
+            '),',
+          ')'
+        ]
+      : [
+          '# Partial Spec: DecisionSpec scaffold (enable SAP_API_HUB_KEY or slice entity for full required_evidence)',
+          'DECISION_SPEC = DecisionSpec(',
+          '    actions=("REVIEW", "ESCALATE", "REJECT"),',
+          ...(numRangeLines.length > 0
+            ? ['    numbers={', ...numRangeLines, '    },']
+            : ['    numbers={},']),
+          '    required_evidence=(' +
+            (requiredEvidence.length > 0
+              ? requiredEvidence.map((r) => pyStr(r)).join(', ') + (requiredEvidence.length === 1 ? ',' : '')
+              : '') +
+            '),',
+          ')'
+        ]),
+    '',
+    '',
+    'def pack_sap_payload(sap_payload: dict | list) -> dict:',
+    '    """Shape & verify a live SAP payload with wirepack before LLM inference."""',
+    '    with Run() as run:',
+    '        view = run.expose(',
+    '            sap_payload,',
+    '            intent="decide",',
+    '            focus_fields=FOCUS_FIELDS,',
+    '            must_see=KEY_FIELDS,',
+    '            policy=DISCLOSURE_POLICY,',
+    `            id_field=${idFieldArg},`,
+    '        )',
+    '        shaped = run.shape_input(',
+    '            sap_payload,',
+    '            focus_fields=FOCUS_FIELDS,',
+    '            always_include_keys=KEY_FIELDS,',
+    `            id_field=${idFieldArg},`,
+    '        )',
+    '        return {"vault_view": view, "shaped": shaped, "key_map": KEY_MAP.snapshot(), "report": run.report()}'
+  ];
+
+  return {
+    targetName,
+    entityType,
+    protocol,
+    stripOdata,
+    completeness: completenessStatus,
+    requiresApiHubKey,
+    fieldCount: prioritized.length,
+    keyFields,
+    focusFields,
+    fieldContracts,
+    outputKeyMapPreview,
+    decisionSpec: {
+      actions: completenessStatus === 'complete' ? ['APPROVE', 'REVIEW', 'REJECT'] : ['REVIEW', 'ESCALATE', 'REJECT'],
+      requiredEvidence
+    },
+    pythonSnippet: pythonLines.join('\n')
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Tool Definitions & Dispatcher (Framework-agnostic for Groq / AI Core / MCP)
 // ---------------------------------------------------------------------------
 
@@ -2401,7 +3581,7 @@ export const SAP_TOOL_DEFINITIONS = [
         },
         path: {
           type: 'string',
-          description: 'Exact endpoint path from outline_sap_spec (e.g., "/A_BusinessPartner").'
+          description: 'Exact endpoint path from outline_sap_spec (e.g., "/A_BusinessPartner") or plain-English search term.'
         },
         method: {
           type: 'string',
@@ -2443,7 +3623,7 @@ export const SAP_TOOL_DEFINITIONS = [
         },
         entityName: {
           type: 'string',
-          description: 'EntityType, EntitySet, ComplexType, or Action name from outline_sap_spec.'
+          description: 'EntityType, EntitySet, ComplexType, Action name, or plain-English/sap:label term (e.g., "buyer", "vendor").'
         }
       },
       required: ['url', 'entityName']

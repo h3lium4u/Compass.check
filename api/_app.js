@@ -8,9 +8,11 @@ import {
   SAP_TOOL_DEFINITIONS,
   executeSapTool,
   buildCodingSpecFromEvidence,
+  buildWirepackContractFromEvidence,
   getCacheStats,
   clearSapCache,
-  assertOfficialSapUrl
+  assertOfficialSapUrl,
+  expandSapQueryTerms
 } from '../slicer/sapTools.js';
 
 dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) });
@@ -238,9 +240,20 @@ function summarizeToolResult(toolName, result) {
       ? `OpenAPI outline: ${result.endpointCount} endpoints, ${result.schemaCount} schemas`
       : `EDMX outline: ${result.entitySetCount} EntitySets, ${result.entityTypeCount} EntityTypes`;
   }
-  if (toolName === 'slice_openapi_endpoint') return result.found ? `${result.method} ${result.path} sliced` : 'Endpoint not found';
-  if (toolName === 'slice_openapi_schema') return result.found ? `Schema ${result.schemaName} sliced` : 'Schema not found';
-  if (toolName === 'slice_edmx_entity') return result.found ? `Entity ${result.entityType?.name || result.entitySet?.name} sliced` : 'Entity not found';
+  if (toolName === 'slice_openapi_endpoint') {
+    if (!result.found) return 'Endpoint not found';
+    const fuzzyTag = result.fuzzyMatched ? ' (semantic match)' : '';
+    return `${result.method} ${result.path} sliced${fuzzyTag}`;
+  }
+  if (toolName === 'slice_openapi_schema') {
+    if (!result.found) return 'Schema not found';
+    return `Schema ${result.schemaName} sliced${result.fuzzyMatched ? ' (semantic match)' : ''}`;
+  }
+  if (toolName === 'slice_edmx_entity') {
+    if (!result.found) return 'Entity not found';
+    const label = result.entityType?.name || result.entitySet?.name || result.actionOrFunction?.name;
+    return `Entity ${label} sliced${result.fuzzyMatched ? ' (label/synonym match)' : ''}`;
+  }
   if (toolName === 'read_sap_help_page') {
     const depthLabel = result.depthReached > 1 ? ` (depth ${result.depthReached})` : '';
     return `Help page sliced${depthLabel}: ${result.title}`;
@@ -330,9 +343,70 @@ function compactToolPayloadForLlm(toolName, payload) {
     return {
       ok: true,
       found: true,
+      fuzzyMatched: Boolean(payload.fuzzyMatched),
+      ...(payload.matchReason ? { matchReason: payload.matchReason } : {}),
+      ...(Array.isArray(payload.matchedProperties) ? { matchedProperties: payload.matchedProperties.slice(0, 8) } : {}),
       sourceUrl: payload.sourceUrl,
       entitySet: payload.entitySet?.name || null,
-      compactSchema: payload.compactSchema
+      compactSchema: payload.compactSchema,
+      ...(Array.isArray(payload.candidateMatches)
+        ? { candidateMatches: payload.candidateMatches.slice(0, 5) }
+        : {}),
+      ...(payload.secondaryMatch?.compactSchema
+        ? {
+            secondaryMatch: {
+              entitySet: payload.secondaryMatch.entitySet,
+              score: payload.secondaryMatch.score,
+              matchedProperties: (payload.secondaryMatch.matchedProperties || []).slice(0, 4),
+              compactSchema: {
+                ...payload.secondaryMatch.compactSchema,
+                properties: (payload.secondaryMatch.compactSchema.properties || []).slice(0, 20)
+              }
+            }
+          }
+        : {})
+    };
+  }
+
+  if (toolName === 'slice_openapi_endpoint' && payload.ok && payload.found) {
+    const resolvedPreview = JSON.stringify(payload.resolvedSchemas || {}).slice(0, 1400);
+    return {
+      ok: true,
+      found: true,
+      fuzzyMatched: Boolean(payload.fuzzyMatched),
+      ...(payload.matchReason ? { matchReason: payload.matchReason } : {}),
+      sourceUrl: payload.sourceUrl,
+      method: payload.method,
+      path: payload.path,
+      summary: payload.operation?.summary || '',
+      parameters: (payload.operation?.parameters || []).slice(0, 10).map((p) => ({
+        name: p.name,
+        in: p.in,
+        required: Boolean(p.required),
+        type: p.schema?.type || p.type || null
+      })),
+      responseCodes: Object.keys(payload.operation?.responses || {}),
+      resolvedSchemasPreview: resolvedPreview,
+      ...(Array.isArray(payload.candidatePaths) ? { candidatePaths: payload.candidatePaths.slice(0, 5) } : {})
+    };
+  }
+
+  if (toolName === 'slice_openapi_schema' && payload.ok && payload.found) {
+    return {
+      ok: true,
+      found: true,
+      fuzzyMatched: Boolean(payload.fuzzyMatched),
+      sourceUrl: payload.sourceUrl,
+      schemaName: payload.schemaName,
+      schemaPreview: JSON.stringify(payload.schema || {}).slice(0, 1600),
+      ...(Array.isArray(payload.candidateSchemas) ? { candidateSchemas: payload.candidateSchemas.slice(0, 5) } : {})
+    };
+  }
+
+  if (toolName === 'outline_sap_spec' && payload.ok) {
+    return {
+      ...payload,
+      ...(payload.info ? { info: { ...payload.info, description: (payload.info.description || '').slice(0, 240) } } : {})
     };
   }
 
@@ -419,17 +493,28 @@ function extractSearchHints(question) {
     .split(/[^a-zA-Z0-9_./-]+/)
     .filter((w) => w.length >= 2 && !QUESTION_FILLER.has(w.toLowerCase()));
 
-  const searchQuery = explicitApiName || keywordTokens.slice(0, 6).join(' ') || withoutUrls.trim().slice(0, 80);
+  const baseKeywordQuery = keywordTokens.slice(0, 6).join(' ') || withoutUrls.trim().slice(0, 80);
+  const expanded = expandSapQueryTerms(baseKeywordQuery);
+  const semanticTerms = expanded.expandedTechnicalTerms.slice(0, 4);
+
+  const searchQuery =
+    explicitApiName ||
+    [...keywordTokens.slice(0, 5), ...semanticTerms.slice(0, 2)].filter(Boolean).join(' ') ||
+    withoutUrls.trim().slice(0, 80);
   const helpQuery = explicitApiName
     ? `${explicitApiName} ${keywordTokens.filter((w) => w.toUpperCase() !== explicitApiName).slice(0, 4).join(' ')}`.trim()
-    : keywordTokens.slice(0, 6).join(' ') || searchQuery;
+    : baseKeywordQuery || searchQuery;
+  const semanticSliceQuery =
+    keywordTokens.length > 0 ? keywordTokens.slice(0, 6).join(' ') : withoutUrls.trim().slice(0, 80);
 
   return {
     apiUrls,
     helpUrls,
     explicitApiName,
     searchQuery,
-    helpQuery
+    helpQuery,
+    semanticSliceQuery,
+    semanticTerms
   };
 }
 
@@ -454,10 +539,13 @@ async function synthesizeAnswerFromEvidence(groq, userQuestion, toolEvidence, co
     .filter((e) => e.tool === 'read_sap_help_page' || e.tool === 'slice_edmx_entity' || e.tool === 'slice_openapi_endpoint')
     .map((e) => ({
       tool: e.tool,
-      title: e.output?.title || e.output?.entitySet || null,
+      title: e.output?.title || e.output?.entitySet || (e.output?.path ? `${e.output.method} ${e.output.path}` : null),
       officialUrl: e.output?.officialUrl || e.output?.sourceUrl || null,
+      ...(e.output?.fuzzyMatched ? { fuzzyMatched: true, matchReason: e.output.matchReason } : {}),
+      ...(Array.isArray(e.output?.matchedProperties) ? { matchedProperties: e.output.matchedProperties } : {}),
       excerpt: e.output?.content ? e.output.content.slice(0, 1200) : undefined,
-      compactSchema: e.output?.compactSchema || undefined
+      compactSchema: e.output?.compactSchema || undefined,
+      ...(e.output?.resolvedSchemasPreview ? { resolvedSchemasPreview: e.output.resolvedSchemasPreview.slice(0, 800) } : {})
     }));
 
   const evidencePayload = {
@@ -530,6 +618,20 @@ app.post('/api/tool', async (req, res) => {
     });
     const citationsMap = new Map();
     extractCitationsFromResult(data, citationsMap);
+    const shouldGenerateContract = [
+      'get_sap_api_details',
+      'outline_sap_spec',
+      'slice_openapi_endpoint',
+      'slice_openapi_schema',
+      'slice_edmx_entity',
+      'read_sap_help_page'
+    ].includes(toolName);
+    let wirepackContract = null;
+    if (shouldGenerateContract && data && typeof data === 'object') {
+      const singleEvidence = [{ tool: toolName, args: args || {}, output: data }];
+      const toolCodingSpec = buildCodingSpecFromEvidence(singleEvidence);
+      wirepackContract = buildWirepackContractFromEvidence(singleEvidence, toolCodingSpec);
+    }
     return res.json({
       ok: true,
       toolName,
@@ -538,6 +640,7 @@ app.post('/api/tool', async (req, res) => {
       cacheHit: Boolean(data?.cacheHit),
       summary: summarizeToolResult(toolName, data),
       data,
+      wirepackContract,
       citations: Array.from(citationsMap.values()),
       cacheStats: getCacheStats()
     });
@@ -729,21 +832,54 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
-    // If user pasted an explicit EDMX / OpenAPI URL and named an entity/path in the prompt, slice it in parallel!
+    // If user pasted an explicit EDMX / OpenAPI URL, match entity/endpoint by literal name, sap:label, or semantic synonyms in parallel!
     if (outlineRes?.ok && outlineRes.specType === 'edmx') {
-      const entityMatch = (outlineRes.entityTypes || []).find(
+      const qExpanded = expandSapQueryTerms(latestUserQuestion);
+      const literalMatch = (outlineRes.entityTypes || []).find(
         (et) =>
-          qLower.includes(et.name.toLowerCase()) || qLower.includes(et.fullName.toLowerCase())
+          qLower.includes(et.name.toLowerCase()) ||
+          qLower.includes(et.fullName.toLowerCase()) ||
+          (et.label && qLower.includes(et.label.toLowerCase()))
       );
-      if (entityMatch) {
+      const synonymOutlineMatch = !literalMatch
+        ? (outlineRes.entityTypes || []).find((et) =>
+            qExpanded.expandedTechnicalTerms.some(
+              (syn) => et.name.toLowerCase().includes(syn.toLowerCase()) || (et.label && et.label.toLowerCase().includes(syn.toLowerCase()))
+            )
+          )
+        : null;
+      const sliceTarget = literalMatch?.name || synonymOutlineMatch?.name || hints.semanticSliceQuery;
+      if (sliceTarget) {
         wave2Tasks.push(
           runSingleTool(
             'slice_edmx_entity',
-            { url: outlineRes.sourceUrl, entityName: entityMatch.name },
+            { url: outlineRes.sourceUrl, entityName: sliceTarget },
             'pre-slicedmx-1'
           )
         );
       }
+    }
+
+    if (outlineRes?.ok && outlineRes.specType === 'openapi' && hints.semanticSliceQuery) {
+      const preferredMethod = /\bpost|create\b/i.test(qLower)
+        ? 'POST'
+        : /\bpatch|update\b/i.test(qLower)
+          ? 'PATCH'
+          : /\bdelete|remove\b/i.test(qLower)
+            ? 'DELETE'
+            : 'GET';
+      const literalEp = (outlineRes.endpoints || []).find((ep) => qLower.includes(ep.path.toLowerCase()));
+      wave2Tasks.push(
+        runSingleTool(
+          'slice_openapi_endpoint',
+          {
+            url: outlineRes.sourceUrl,
+            path: literalEp?.path || hints.semanticSliceQuery,
+            method: literalEp?.method || preferredMethod
+          },
+          'pre-sliceopenapi-1'
+        )
+      );
     }
 
     if (wave2Tasks.length > 0) {
@@ -819,6 +955,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     const codingSpec = buildCodingSpecFromEvidence(rawToolEvidence);
+    const wirepackContract = buildWirepackContractFromEvidence(rawToolEvidence, codingSpec);
 
     if (!finalAssistantText.trim() && toolEvidence.length > 0) {
       const synth = await synthesizeAnswerFromEvidence(groq, latestUserQuestion, toolEvidence, codingSpec);
@@ -835,6 +972,7 @@ app.post('/api/chat', async (req, res) => {
       reply: finalAssistantText,
       answer: finalAssistantText,
       codingSpec,
+      wirepackContract,
       model: answeringModel,
       toolModel: TOOL_MODEL,
       synthesisModel: SYNTHESIS_MODEL,

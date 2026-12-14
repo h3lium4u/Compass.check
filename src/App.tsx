@@ -62,6 +62,39 @@ interface CodingSpec {
   };
 }
 
+interface WirepackFieldContract {
+  kind: string;
+  sapType: string;
+  preserve_leading_zeros: boolean;
+  max_length: number | null;
+  numeric_type: string | null;
+  scale: number | null;
+  int64_protected: boolean;
+  required: boolean;
+  isKey: boolean;
+  sapLabel: string | null;
+  reason: string;
+}
+
+interface WirepackContract {
+  targetName: string;
+  entityType: string | null;
+  protocol: string;
+  stripOdata: boolean;
+  completeness: 'complete' | 'partial';
+  requiresApiHubKey: boolean;
+  fieldCount: number;
+  keyFields: string[];
+  focusFields: string[];
+  fieldContracts: Record<string, WirepackFieldContract>;
+  outputKeyMapPreview: Record<string, string>;
+  decisionSpec: {
+    actions: string[];
+    requiredEvidence: string[];
+  };
+  pythonSnippet: string;
+}
+
 interface ToolTraceItem {
   id: string;
   stepNumber: number;
@@ -85,6 +118,7 @@ interface ChatMessage {
   toolTrace?: ToolTraceItem[];
   citations?: Citation[];
   codingSpec?: CodingSpec | null;
+  wirepackContract?: WirepackContract | null;
 }
 
 interface HealthState {
@@ -662,7 +696,9 @@ export default function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [activeSlice, setActiveSlice] = useState<ToolTraceItem | null>(null);
   const [activeCodingSpec, setActiveCodingSpec] = useState<CodingSpec | null>(null);
+  const [activeWirepackContract, setActiveWirepackContract] = useState<WirepackContract | null>(null);
   const [copiedSpec, setCopiedSpec] = useState(false);
+  const [copiedWirepack, setCopiedWirepack] = useState(false);
   const [quickQuery, setQuickQuery] = useState('Business Partner');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionGroqKey, setSessionGroqKey] = useState('');
@@ -744,12 +780,16 @@ export default function App() {
         model: data.model,
         toolTrace: data.toolTrace || [],
         citations: data.citations || [],
-        codingSpec: data.codingSpec || null
+        codingSpec: data.codingSpec || null,
+        wirepackContract: data.wirepackContract || null
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
       if (data.codingSpec) {
         setActiveCodingSpec(data.codingSpec);
+      }
+      if (data.wirepackContract) {
+        setActiveWirepackContract(data.wirepackContract);
       }
       if (data.activeSlice) {
         setActiveSlice(data.activeSlice);
@@ -792,6 +832,9 @@ export default function App() {
         sliceData: data.data
       };
       setActiveSlice(traceItem);
+      if (data.wirepackContract) {
+        setActiveWirepackContract(data.wirepackContract);
+      }
       await refreshHealth();
     } catch (err: any) {
       setErrorBanner(err?.message || 'Failed to run direct live slicer tool.');
@@ -1074,7 +1117,7 @@ export default function App() {
               </div>
             )}
 
-            {!activeSlice && !activeCodingSpec && !directLoading && (
+            {!activeSlice && !activeCodingSpec && !activeWirepackContract && !directLoading && (
               <IllustratedMessage
                 name="NoData"
                 titleText="No Live Spec Slice Selected"
@@ -1082,7 +1125,7 @@ export default function App() {
               />
             )}
 
-            {(activeSlice || activeCodingSpec) && (
+            {(activeSlice || activeCodingSpec || activeWirepackContract) && (
               <TabContainer>
                 <Tab text="Structured View" selected>
                   <div style={{ paddingTop: '0.5rem' }}>
@@ -1143,6 +1186,54 @@ export default function App() {
                 <Tab text="Raw JSON Slice">
                   <div style={{ paddingTop: '0.5rem' }}>
                     <pre className="json-viewer">{JSON.stringify(activeSlice?.sliceData || {}, null, 2)}</pre>
+                  </div>
+                </Tab>
+                <Tab text="wirepack Contract">
+                  <div style={{ paddingTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                    {activeWirepackContract ? (
+                      <>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <Tag design="Information" hideStateIcon size="S">
+                              Target: {activeWirepackContract.targetName}
+                            </Tag>
+                            <Tag design="Neutral" hideStateIcon size="S">
+                              strip_odata: {activeWirepackContract.stripOdata ? 'True' : 'False'}
+                            </Tag>
+                            <Tag design="Neutral" hideStateIcon size="S">
+                              {activeWirepackContract.fieldCount} FieldContracts
+                            </Tag>
+                            <Tag
+                              design={activeWirepackContract.completeness === 'complete' ? 'Positive' : 'Critical'}
+                              size="S"
+                            >
+                              {activeWirepackContract.completeness === 'complete' ? 'Complete' : 'Partial'}
+                            </Tag>
+                          </div>
+                          <Button
+                            design="Transparent"
+                            icon="copy"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(activeWirepackContract.pythonSnippet);
+                              setCopiedWirepack(true);
+                              setTimeout(() => setCopiedWirepack(false), 1800);
+                            }}
+                          >
+                            {copiedWirepack ? 'Copied!' : 'Copy Python'}
+                          </Button>
+                        </div>
+
+                        {activeWirepackContract.completeness === 'partial' && activeWirepackContract.requiresApiHubKey && (
+                          <MessageStrip design="Information" hideCloseButton>
+                            Partial spec: configure SAP_API_HUB_KEY to unlock full /$value EDMX/OpenAPI property types.
+                          </MessageStrip>
+                        )}
+
+                        <pre className="json-viewer">{activeWirepackContract.pythonSnippet}</pre>
+                      </>
+                    ) : (
+                      <Text>Run a chat query or slice tool to generate a ready-to-paste wirepack Python contract.</Text>
+                    )}
                   </div>
                 </Tab>
               </TabContainer>
