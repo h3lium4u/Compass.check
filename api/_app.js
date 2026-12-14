@@ -340,6 +340,7 @@ function compactToolPayloadForLlm(toolName, payload) {
   }
 
   if (toolName === 'slice_edmx_entity' && payload.ok && payload.compactSchema) {
+    const isTruncated = Boolean(payload.compactSchema?.propertiesTruncated);
     return {
       ok: true,
       found: true,
@@ -349,6 +350,12 @@ function compactToolPayloadForLlm(toolName, payload) {
       sourceUrl: payload.sourceUrl,
       entitySet: payload.entitySet?.name || null,
       compactSchema: payload.compactSchema,
+      truncated: isTruncated,
+      ...(isTruncated
+        ? {
+            truncationNote: `Entity ${payload.compactSchema.name} has ${payload.compactSchema.totalProperties} properties; compactSchema is capped at 60 prioritized fields.`
+          }
+        : {}),
       ...(Array.isArray(payload.candidateMatches)
         ? { candidateMatches: payload.candidateMatches.slice(0, 5) }
         : {}),
@@ -369,7 +376,10 @@ function compactToolPayloadForLlm(toolName, payload) {
   }
 
   if (toolName === 'slice_openapi_endpoint' && payload.ok && payload.found) {
-    const resolvedPreview = JSON.stringify(payload.resolvedSchemas || {}).slice(0, 1400);
+    const rawSchemasJson = JSON.stringify(payload.resolvedSchemas || {});
+    const resolvedPreview = rawSchemasJson.slice(0, 1400);
+    const paramList = payload.operation?.parameters || [];
+    const isTruncated = rawSchemasJson.length > 1400 || paramList.length > 10;
     return {
       ok: true,
       found: true,
@@ -379,7 +389,7 @@ function compactToolPayloadForLlm(toolName, payload) {
       method: payload.method,
       path: payload.path,
       summary: payload.operation?.summary || '',
-      parameters: (payload.operation?.parameters || []).slice(0, 10).map((p) => ({
+      parameters: paramList.slice(0, 10).map((p) => ({
         name: p.name,
         in: p.in,
         required: Boolean(p.required),
@@ -387,18 +397,28 @@ function compactToolPayloadForLlm(toolName, payload) {
       })),
       responseCodes: Object.keys(payload.operation?.responses || {}),
       resolvedSchemasPreview: resolvedPreview,
+      truncated: isTruncated,
+      ...(isTruncated
+        ? {
+            truncationNote: `OpenAPI slice preview clipped (${rawSchemasJson.length} schema chars, ${paramList.length} params); inspect Raw JSON or slice individual schemas.`
+          }
+        : {}),
       ...(Array.isArray(payload.candidatePaths) ? { candidatePaths: payload.candidatePaths.slice(0, 5) } : {})
     };
   }
 
   if (toolName === 'slice_openapi_schema' && payload.ok && payload.found) {
+    const rawSchemaJson = JSON.stringify(payload.schema || {});
+    const isTruncated = rawSchemaJson.length > 1600;
     return {
       ok: true,
       found: true,
       fuzzyMatched: Boolean(payload.fuzzyMatched),
       sourceUrl: payload.sourceUrl,
       schemaName: payload.schemaName,
-      schemaPreview: JSON.stringify(payload.schema || {}).slice(0, 1600),
+      schemaPreview: rawSchemaJson.slice(0, 1600),
+      truncated: isTruncated,
+      ...(isTruncated ? { truncationNote: `OpenAPI schema JSON clipped at 1600 of ${rawSchemaJson.length} chars.` } : {}),
       ...(Array.isArray(payload.candidateSchemas) ? { candidateSchemas: payload.candidateSchemas.slice(0, 5) } : {})
     };
   }
@@ -411,21 +431,37 @@ function compactToolPayloadForLlm(toolName, payload) {
   }
 
   if (toolName === 'read_sap_help_page' && payload.ok) {
+    const rawContent = payload.content || '';
+    const rawTables = payload.tables || [];
+    const rawCodeBlocks = payload.codeBlocks || [];
+    const contentClipped = rawContent.length > 1500;
+    const tablesClipped = rawTables.length > 2 || rawTables.some((t) => (t.rows || []).length > 14);
+    const codeClipped = rawCodeBlocks.length > 2 || rawCodeBlocks.some((cb) => cb.length > 500);
+    const upstreamTruncated = Boolean(payload.truncated || payload.truncationDetails?.contentTruncated);
+    const isTruncated = upstreamTruncated || contentClipped || tablesClipped || codeClipped;
+
+    const reasons = [];
+    if (payload.truncationDetails?.reason) reasons.push(payload.truncationDetails.reason);
+    if (contentClipped) reasons.push(`Help excerpt clipped from ${rawContent.length} to 1500 chars for LLM token budget`);
+    if (tablesClipped) reasons.push(`Help HTML tables capped (<=2 tables, <=14 rows each)`);
+    if (codeClipped) reasons.push(`Help code blocks capped (<=2 blocks, <=500 chars each)`);
+
     return {
       ok: true,
       title: payload.title,
       officialUrl: payload.officialUrl || payload.sourceUrl,
       depthReached: payload.depthReached || 1,
       traversedPages: payload.traversedPages || [],
-      tables: (payload.tables || []).slice(0, 2).map((t) => ({
+      tables: rawTables.slice(0, 2).map((t) => ({
         pageTitle: t.pageTitle,
         headers: t.headers,
         rows: (t.rows || []).slice(0, 14)
       })),
-      codeBlocks: (payload.codeBlocks || []).slice(0, 2).map((cb) => cb.slice(0, 500)),
-      childLinks: (payload.childLinks || []).slice(0, 5),
-      content: (payload.content || '').slice(0, 1500),
-      truncated: payload.truncated
+      codeBlocks: rawCodeBlocks.slice(0, 2).map((cb) => cb.slice(0, 500)),
+      childLinks: (payload.childLinks || []).slice(0, 5).map((cl) => ({ title: cl.title, url: cl.url })),
+      content: rawContent.slice(0, 1500),
+      truncated: isTruncated,
+      ...(isTruncated ? { truncationNote: reasons.join('; ') } : {})
     };
   }
 
@@ -534,7 +570,172 @@ function rankHelpResultForQuestion(item, questionLower) {
   return score;
 }
 
-async function synthesizeAnswerFromEvidence(groq, userQuestion, toolEvidence, codingSpec) {
+export function analyzeEvidenceGapsAndFollowUps(
+  userQuestion,
+  rawToolEvidence = [],
+  codingSpec = null,
+  compactedEvidence = []
+) {
+  const question = String(userQuestion || '');
+  const qLower = question.toLowerCase();
+  const evidenceCorpus = JSON.stringify({
+    rawToolEvidence,
+    codingSpec
+  }).toLowerCase();
+
+  const missingRequestedTargets = [];
+  const truncationNoteSet = new Set(codingSpec?.completeness?.truncationNotes || []);
+  const childLinkMap = new Map();
+
+  for (const cl of codingSpec?.completeness?.unfollowedChildLinks || []) {
+    if (cl?.url && cl?.title && !childLinkMap.has(cl.url)) {
+      childLinkMap.set(cl.url, { title: cl.title, url: cl.url });
+    }
+  }
+
+  for (const item of [...(compactedEvidence || []), ...(rawToolEvidence || [])]) {
+    const out = item?.output || item?.sliceData;
+    if (!out || typeof out !== 'object') continue;
+    if (out.truncationNote) truncationNoteSet.add(out.truncationNote);
+    else if (out.truncationDetails?.reason) truncationNoteSet.add(out.truncationDetails.reason);
+    else if (out.truncated) truncationNoteSet.add(`${item.tool || 'Tool'} output was truncated to stay within budget.`);
+
+    for (const cl of out.childLinks || []) {
+      if (
+        cl?.url &&
+        cl?.title &&
+        !/\/link-disclaimer\b|\.(?:xlsx?|pdf|zip|csv)(?:$|\?)/i.test(cl.url) &&
+        !childLinkMap.has(cl.url)
+      ) {
+        childLinkMap.set(cl.url, { title: cl.title, url: cl.url });
+      }
+    }
+  }
+
+  // 1. Check requested communication scenarios (e.g., SAP_COM_0109)
+  const comMatches = Array.from(new Set(question.match(/\bSAP_COM_\d+\b/gi) || [])).map((m) => m.toUpperCase());
+  for (const comId of comMatches) {
+    if (!evidenceCorpus.includes(comId.toLowerCase())) {
+      missingRequestedTargets.push(`Communication scenario ${comId} was not found in the retrieved slices.`);
+    }
+  }
+  if (
+    comMatches.length === 0 &&
+    /communication\s+scenario/i.test(question) &&
+    (codingSpec?.authentication?.communicationScenarios?.length || 0) === 0 &&
+    !/sap_com_\d+/i.test(evidenceCorpus)
+  ) {
+    missingRequestedTargets.push('Communication scenario ID (SAP_COM_*) was not returned in the retrieved slices.');
+  }
+
+  // 2. Check requested OData navigation paths / properties (e.g., /to_Item or to_BusinessPartnerAddress)
+  const navMatches = Array.from(new Set(question.match(/(?:\/)?\bto_[A-Za-z0-9_]+\b/g) || []));
+  for (const rawNav of navMatches) {
+    const cleanNav = rawNav.replace(/^\//, '');
+    const navFoundInEvidence = evidenceCorpus.includes(cleanNav.toLowerCase());
+    const navOpOrTargetSliced =
+      (codingSpec?.operations || []).some((op) => String(op.path || '').toLowerCase().includes(cleanNav.toLowerCase())) ||
+      (codingSpec?.entities || []).some((ent) =>
+        String(ent.entitySet || ent.entityType || '')
+          .toLowerCase()
+          .includes(cleanNav.replace(/^to_/, '').toLowerCase())
+      );
+
+    if (!navFoundInEvidence) {
+      missingRequestedTargets.push(`Navigation path ${rawNav} did not appear in the retrieved slices.`);
+    } else if (!navOpOrTargetSliced) {
+      missingRequestedTargets.push(
+        `Navigation property ${rawNav} appears in metadata, but its target child entity/operation payload was not sliced yet.`
+      );
+    }
+  }
+
+  // 3. Check explicit entity / API names mentioned in the question
+  const explicitTechNames = Array.from(
+    new Set(question.match(/\b(?:API|OP_API|CE)_[A-Z0-9_]+\b/gi) || [])
+  ).map((s) => s.toUpperCase());
+  for (const tech of explicitTechNames) {
+    if (!evidenceCorpus.includes(tech.toLowerCase())) {
+      missingRequestedTargets.push(`Technical API identifier ${tech} did not appear in retrieved outputs.`);
+    }
+  }
+
+  // 4. Build up to 3 concrete, actionable follow-up queries
+  const queries = [];
+  const addQuery = (q) => {
+    const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
+    if (trimmed && !queries.includes(trimmed) && queries.length < 3) {
+      queries.push(trimmed);
+    }
+  };
+
+  const apiLabel = codingSpec?.apiName || codingSpec?.title || 'this SAP API';
+  const unfollowedChildren = Array.from(childLinkMap.values());
+
+  for (const comId of comMatches) {
+    if (!evidenceCorpus.includes(comId.toLowerCase())) {
+      addQuery(`Search SAP Help Portal for communication scenario ${comId} setup and authentication for ${apiLabel}`);
+    }
+  }
+
+  for (const rawNav of navMatches) {
+    const cleanNav = rawNav.replace(/^\//, '');
+    const suffix = cleanNav.replace(/^to_/, '');
+    const navEntityUrl = (codingSpec?.entities || []).find((e) => e.sourceUrl && String(e.sourceUrl).includes('api.sap.com'))?.sourceUrl;
+    if (navEntityUrl) {
+      addQuery(`Slice ${suffix} fields and key properties from ${navEntityUrl}`);
+    } else {
+      addQuery(`Search SAP Help Portal for ${apiLabel} ${cleanNav} entity fields and sample payload`);
+    }
+  }
+
+  // Score unfollowed Help child links by overlap with question/missing terms + coding relevance
+  const scoredChildren = unfollowedChildren
+    .map((cl) => {
+      const tLower = cl.title.toLowerCase();
+      let score = 0;
+      if (/item|create|header|auth|communication|scenario|overview|operations|business partner|sales order/i.test(tLower)) {
+        score += 10;
+      }
+      for (const tok of qLower.split(/[^a-z0-9_]+/).filter((w) => w.length >= 3)) {
+        if (tLower.includes(tok)) score += 15;
+      }
+      return { ...cl, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  for (const child of scoredChildren) {
+    if (queries.length >= 3) break;
+    addQuery(`Read "${child.title}" at ${child.url}`);
+  }
+
+  if (queries.length < 3 && codingSpec?.completeness?.requiresApiHubKey) {
+    addQuery(`Search SAP Help Portal for ${apiLabel} mandatory fields, headers, and sample payload`);
+  }
+
+  if (queries.length < 3 && truncationNoteSet.size > 0) {
+    const topHelpUrl = (codingSpec?.sources || []).find((u) => u.includes('help.sap.com/docs/'));
+    if (topHelpUrl) {
+      addQuery(`Read ${topHelpUrl} focusing on authentication, communication scenarios, and item payload tables`);
+    }
+  }
+
+  return {
+    truncationNotes: Array.from(truncationNoteSet),
+    missingRequestedTargets,
+    unfollowedChildLinks: scoredChildren.slice(0, 5).map(({ title, url }) => ({ title, url })),
+    suggestedQueries: queries
+  };
+}
+
+async function synthesizeAnswerFromEvidence(
+  groq,
+  userQuestion,
+  toolEvidence,
+  codingSpec,
+  evidenceGaps = null
+) {
+  const gaps = evidenceGaps || analyzeEvidenceGapsAndFollowUps(userQuestion, toolEvidence, codingSpec, toolEvidence);
   const conciseHighlights = toolEvidence
     .filter((e) => e.tool === 'read_sap_help_page' || e.tool === 'slice_edmx_entity' || e.tool === 'slice_openapi_endpoint')
     .map((e) => ({
@@ -543,25 +744,48 @@ async function synthesizeAnswerFromEvidence(groq, userQuestion, toolEvidence, co
       officialUrl: e.output?.officialUrl || e.output?.sourceUrl || null,
       ...(e.output?.fuzzyMatched ? { fuzzyMatched: true, matchReason: e.output.matchReason } : {}),
       ...(Array.isArray(e.output?.matchedProperties) ? { matchedProperties: e.output.matchedProperties } : {}),
+      ...(e.output?.truncated ? { truncated: true, truncationNote: e.output.truncationNote || 'Slice content truncated.' } : {}),
       excerpt: e.output?.content ? e.output.content.slice(0, 1200) : undefined,
       compactSchema: e.output?.compactSchema || undefined,
+      ...(Array.isArray(e.output?.childLinks) && e.output.childLinks.length > 0
+        ? { childLinks: e.output.childLinks.slice(0, 3) }
+        : {}),
       ...(e.output?.resolvedSchemasPreview ? { resolvedSchemasPreview: e.output.resolvedSchemasPreview.slice(0, 800) } : {})
     }));
 
+  const compactCodingSpec = codingSpec
+    ? {
+        ...codingSpec,
+        entities: (codingSpec.entities || []).slice(0, 6).map((ent) => ({
+          ...ent,
+          mandatoryFields: (ent.mandatoryFields || []).slice(0, 15),
+          optionalFields: (ent.optionalFields || []).slice(0, 8),
+          ...(Array.isArray(ent.optionalFields) && ent.optionalFields.length > 8
+            ? { totalOptionalFields: ent.optionalFields.length }
+            : {}),
+          properties: (ent.properties || []).slice(0, 18)
+        }))
+      }
+    : null;
+
   const evidencePayload = {
-    codingSpecSummary: codingSpec,
+    truncationNotes: gaps.truncationNotes,
+    missingRequestedTargets: gaps.missingRequestedTargets,
+    unfollowedChildLinks: gaps.unfollowedChildLinks,
+    suggestedFollowUps: gaps.suggestedQueries,
+    codingSpecSummary: compactCodingSpec,
     highlights: conciseHighlights
   };
   const evidenceJson = JSON.stringify(evidencePayload).slice(0, 5500);
   const { data, usedModel } = await callGroqSafely(groq, {
     model: SYNTHESIS_MODEL,
     fallbackModels: [TOOL_MODEL, 'llama-3.3-70b-versatile'],
-    maxCompletionTokens: 1100,
+    maxCompletionTokens: 1500,
     messages: [
       {
         role: 'system',
         content:
-          'You are the SAP Official Live Spec Assistant. Synthesize a clear, accurate, well-structured Markdown answer using ONLY the provided live SAP tool outputs and codingSpecSummary. Include: (1) API & base URLs, (2) Auth & required headers (including X-CSRF-Token if applicable), (3) Endpoints / Entity Sets / Keys / Mandatory fields, (4) Sample payload if present, and (5) Completeness disclosure if raw /$value specs require SAP_API_HUB_KEY. Cite exact https://api.sap.com/... and https://help.sap.com/... URLs as normal Markdown links (never use 【...】 brackets). STRICT ZERO-HALLUCINATION RULE: Never invent endpoints, entity set names, fields, or request skeletons—if codingSpecSummary.operations or codingSpecSummary.entities is empty, explicitly state they were not extracted rather than guessing example names.'
+          'You are the SAP Official Live Spec Assistant. Synthesize a clear, accurate, well-structured Markdown answer using ONLY the provided live SAP tool outputs and codingSpecSummary. Include: (1) API & base URLs, (2) Auth & required headers (including X-CSRF-Token if applicable), (3) Endpoints / Entity Sets / Keys / Mandatory fields (keep optional fields compact as one inline comma-separated summary of up to 8 examples instead of a 30-row table), (4) Sample payload if present, and (5) Completeness & Truncation Disclosure: NEVER smooth over cut-off sentences, [truncated] markers, or clipped table rows—explicitly note every truncated slice (from truncated: true / truncationNotes / truncationNote) and explicitly state when any requested detail (from missingRequestedTargets, e.g. SAP_COM_* scenario or /to_* navigation property) did not appear in the current slice. End with a "## Suggested Follow-Up Queries" section containing 2-3 concise natural-language chat prompts (based on suggestedFollowUps and unfollowedChildLinks; no raw curl/GET code blocks). Cite exact https://api.sap.com/... and https://help.sap.com/... URLs as normal Markdown links (never use 【...】 brackets). STRICT ZERO-HALLUCINATION RULE: Never invent endpoints, entity set names (do NOT guess unverified names like A_SalesOrderHeader), fields, communication scenarios, or request skeletons.'
       },
       {
         role: 'user',
@@ -570,10 +794,34 @@ async function synthesizeAnswerFromEvidence(groq, userQuestion, toolEvidence, co
     ]
   });
 
+  const choice = data.choices?.[0];
+  let text =
+    choice?.message?.content?.trim() ||
+    'Live SAP data was retrieved (see Tool Trace and Live Spec Slice), but synthesis returned empty text.';
+
+  const hitLengthLimit = choice?.finish_reason === 'length';
+  const hasFollowUpHeading = /Suggested\s+Follow[\u2010-\u2015-]Up/i.test(text);
+  const hasTruncationHeading = /Completeness|Truncation/i.test(text);
+  if (
+    hitLengthLimit ||
+    ((gaps.truncationNotes.length > 0 || gaps.missingRequestedTargets.length > 0 || gaps.suggestedQueries.length > 0) &&
+      !hasFollowUpHeading)
+  ) {
+    const gapBullets = [
+      ...(hitLengthLimit ? ['Model synthesis output hit maxCompletionTokens before completing all sections.'] : []),
+      ...gaps.truncationNotes.map((n) => `Truncated slice: ${n}`),
+      ...gaps.missingRequestedTargets.map((m) => `Missing in current slice: ${m}`)
+    ];
+    if (gapBullets.length > 0 && !hasTruncationHeading) {
+      text += `\n\n### Completeness & Truncation Notes\n${gapBullets.map((b) => `- ${b}`).join('\n')}`;
+    }
+    if (gaps.suggestedQueries.length > 0 && !hasFollowUpHeading) {
+      text += `\n\n## Suggested Follow-Up Queries\n${gaps.suggestedQueries.map((q) => `- ${q}`).join('\n')}`;
+    }
+  }
+
   return {
-    text:
-      data.choices?.[0]?.message?.content?.trim() ||
-      'Live SAP data was retrieved (see Tool Trace and Live Spec Slice), but synthesis returned empty text.',
+    text,
     usedModel
   };
 }
@@ -956,13 +1204,37 @@ app.post('/api/chat', async (req, res) => {
 
     const codingSpec = buildCodingSpecFromEvidence(rawToolEvidence);
     const wirepackContract = buildWirepackContractFromEvidence(rawToolEvidence, codingSpec);
+    const evidenceGaps = analyzeEvidenceGapsAndFollowUps(
+      latestUserQuestion,
+      rawToolEvidence,
+      codingSpec,
+      toolEvidence
+    );
 
     if (!finalAssistantText.trim() && toolEvidence.length > 0) {
-      const synth = await synthesizeAnswerFromEvidence(groq, latestUserQuestion, toolEvidence, codingSpec);
+      const synth = await synthesizeAnswerFromEvidence(
+        groq,
+        latestUserQuestion,
+        toolEvidence,
+        codingSpec,
+        evidenceGaps
+      );
       finalAssistantText = synth.text;
       answeringModel = synth.usedModel;
     } else if (!finalAssistantText.trim()) {
       finalAssistantText = 'No live SAP tool output or model answer was generated for this request.';
+    } else if (
+      (evidenceGaps.missingRequestedTargets.length > 0 || evidenceGaps.truncationNotes.length > 0) &&
+      !/Suggested\s+Follow[\u2010-\u2015-]Up/i.test(finalAssistantText)
+    ) {
+      const notes = [
+        ...evidenceGaps.truncationNotes.map((n) => `- Truncation: ${n}`),
+        ...evidenceGaps.missingRequestedTargets.map((m) => `- Missing in current slice: ${m}`)
+      ];
+      const followUps = evidenceGaps.suggestedQueries.map((q) => `- ${q}`);
+      finalAssistantText += `\n\n### Slice Completeness & Truncation Notes\n${notes.join('\n')}${
+        followUps.length > 0 ? `\n\n## Suggested Follow-Up Queries\n${followUps.join('\n')}` : ''
+      }`;
     }
 
     const activeSlice = pickBestActiveSlice(toolTrace);
@@ -973,6 +1245,7 @@ app.post('/api/chat', async (req, res) => {
       answer: finalAssistantText,
       codingSpec,
       wirepackContract,
+      suggestedQueries: evidenceGaps.suggestedQueries,
       model: answeringModel,
       toolModel: TOOL_MODEL,
       synthesisModel: SYNTHESIS_MODEL,

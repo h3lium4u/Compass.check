@@ -119,6 +119,7 @@ interface ChatMessage {
   citations?: Citation[];
   codingSpec?: CodingSpec | null;
   wirepackContract?: WirepackContract | null;
+  suggestedQueries?: string[];
 }
 
 interface HealthState {
@@ -1373,7 +1374,8 @@ export default function App() {
         toolTrace: data.toolTrace || [],
         citations: data.citations || [],
         codingSpec: data.codingSpec || null,
-        wirepackContract: data.wirepackContract || null
+        wirepackContract: data.wirepackContract || null,
+        suggestedQueries: Array.isArray(data.suggestedQueries) ? data.suggestedQueries : []
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
@@ -1524,7 +1526,9 @@ export default function App() {
               </div>
             )}
 
-            {messages.map((msg) => (
+            {messages.map((msg, msgIdx) => {
+              const isLatestAssistant = msg.role === 'assistant' && msgIdx === messages.length - 1;
+              return (
               <div
                 key={msg.id}
                 className={`chat-msg ${msg.role === 'user' ? 'chat-msg-user' : 'chat-msg-assistant'}`}
@@ -1607,8 +1611,30 @@ export default function App() {
                     ))}
                   </div>
                 )}
+
+                {isLatestAssistant && msg.suggestedQueries && msg.suggestedQueries.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', paddingTop: '0.35rem' }}>
+                    <Text style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--sap-muted)' }}>
+                      Suggested Follow-Up Queries:
+                    </Text>
+                    <div className="quick-prompts">
+                      {msg.suggestedQueries.map((sq) => (
+                        <Button
+                          key={sq}
+                          design="Default"
+                          icon="lightbulb"
+                          disabled={loading}
+                          onClick={() => sendMessage(sq)}
+                        >
+                          {sq}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
-            ))}
+              );
+            })}
 
             {loading && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', padding: '0.5rem' }}>

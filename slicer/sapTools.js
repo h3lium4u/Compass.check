@@ -2312,8 +2312,9 @@ function extractHelpArtifacts(htmlBody, baseUrl) {
   while ((linkMatch = linkRegex.exec(htmlBody)) !== null) {
     const resolved = resolveHelpUrl(linkMatch[1], baseUrl);
     if (!resolved || seenUrls.has(resolved.url)) continue;
+    if (/\/link-disclaimer\b|\.(?:xlsx?|pdf|zip|csv)(?:$|\?)/i.test(resolved.url)) continue;
     const title = stripHtmlTags(linkMatch[2]);
-    if (!title) continue;
+    if (!title || /^https?:\/\//i.test(title)) continue;
     seenUrls.add(resolved.url);
     childLinks.push({
       title: title.slice(0, 120),
@@ -2682,17 +2683,46 @@ export async function readSapHelpPage(
 
   // Allocate budget cleanly across traversed depths
   const perPageBudget = Math.max(700, Math.floor(charBudget / Math.max(traversedPages.length, 1)));
+  let anyPageExcerptTruncated = false;
   const combinedParts = traversedPages.map((tp) => {
     const header = `[Depth ${tp.depth}] ${tp.title} (${tp.url})`;
-    const body =
-      tp.excerpt.length > perPageBudget ? `${tp.excerpt.slice(0, perPageBudget)}... [truncated]` : tp.excerpt;
+    const isExcerptClipped = tp.excerpt.length > perPageBudget;
+    if (isExcerptClipped) anyPageExcerptTruncated = true;
+    const body = isExcerptClipped ? `${tp.excerpt.slice(0, perPageBudget)}... [truncated]` : tp.excerpt;
     return `${header}\n${body}`;
   });
   const combinedRaw = combinedParts.join('\n\n---\n\n');
-  const truncated = combinedRaw.length > charBudget;
-  const contentSlice = truncated
+  const budgetTruncated = combinedRaw.length > charBudget;
+  const truncated = budgetTruncated || anyPageExcerptTruncated;
+  const contentSlice = budgetTruncated
     ? `${combinedRaw.slice(0, charBudget)}\n\n... [Truncated; pass sectionQuery or followQuery to target a specific heading]`
     : combinedRaw;
+
+  const truncationReasons = [];
+  if (truncated) {
+    truncationReasons.push(
+      budgetTruncated
+        ? `Combined Help text (${combinedRaw.length} chars) exceeded maxChars budget (${charBudget})`
+        : `Section excerpt clipped at perPageBudget (${perPageBudget} chars)`
+    );
+  }
+  if (remainingLinks.length > 0) {
+    truncationReasons.push(
+      `${remainingLinks.length} child links were not followed (depth <= ${maxDepth}, maxChildPages <= ${perHopLimit}, maxPages = ${MAX_TOTAL_PAGES})`
+    );
+  }
+
+  const truncationDetails = {
+    contentTruncated: truncated,
+    charBudget,
+    rawContentChars: combinedRaw.length,
+    pagesTraversed: traversedPages.length,
+    maxTotalPages: MAX_TOTAL_PAGES,
+    maxDepth,
+    maxChildPages: perHopLimit,
+    unfollowedChildLinksCount: remainingLinks.length,
+    reason: truncationReasons.length > 0 ? truncationReasons.join('; ') : null
+  };
 
   const result = {
     ok: true,
@@ -2714,6 +2744,7 @@ export async function readSapHelpPage(
     childLinks: remainingLinks,
     content: contentSlice,
     truncated,
+    truncationDetails,
     cacheHit: allCacheHits,
     fetchedAt: latestFetchedAt
   };
@@ -2818,7 +2849,9 @@ export function buildCodingSpecFromEvidence(toolEvidence = []) {
       requiresApiHubKey: false,
       depthReached: 1,
       missingParts: [],
-      unfollowedChildLinksCount: 0
+      unfollowedChildLinksCount: 0,
+      unfollowedChildLinks: [],
+      truncationNotes: []
     }
   };
 
@@ -2831,6 +2864,8 @@ export function buildCodingSpecFromEvidence(toolEvidence = []) {
   const sourceSet = new Set();
   const payloadSet = new Set();
   const missingSet = new Set();
+  const unfollowedLinkMap = new Map();
+  const truncationNoteSet = new Set();
 
   let hasEdmxOrOpenApiSpec = false;
   let hasApiDetails = false;
@@ -2920,6 +2955,11 @@ export function buildCodingSpecFromEvidence(toolEvidence = []) {
     if (toolName === 'slice_edmx_entity' && out.ok && out.found) {
       hasEdmxOrOpenApiSpec = true;
       const cs = out.compactSchema || {};
+      if (cs.propertiesTruncated && cs.totalProperties) {
+        truncationNoteSet.add(
+          `Entity ${out.entitySet?.name || cs.name} has ${cs.totalProperties} properties; compactSchema includes top 60.`
+        );
+      }
       const keyName = out.entitySet?.name || cs.name || out.entityType?.name;
       if (keyName) {
         entityMap.set(keyName, {
@@ -2942,6 +2982,17 @@ export function buildCodingSpecFromEvidence(toolEvidence = []) {
       }
       if (Array.isArray(out.childLinks)) {
         spec.completeness.unfollowedChildLinksCount += out.childLinks.length;
+        for (const cl of out.childLinks) {
+          if (cl?.url && cl?.title && !unfollowedLinkMap.has(cl.url) && unfollowedLinkMap.size < 8) {
+            unfollowedLinkMap.set(cl.url, { title: cl.title, url: cl.url });
+          }
+        }
+      }
+      if (out.truncated || out.truncationDetails?.contentTruncated) {
+        truncationNoteSet.add(
+          out.truncationDetails?.reason ||
+            `Help page "${out.title || out.sourceUrl}" was truncated at maxChars/maxChildPages budget.`
+        );
       }
       for (const tp of out.traversedPages || []) addSource(tp.url);
 
@@ -2996,6 +3047,8 @@ export function buildCodingSpecFromEvidence(toolEvidence = []) {
     missingSet.add('No endpoint operations or entity property definitions were extracted yet');
   }
 
+  spec.completeness.unfollowedChildLinks = Array.from(unfollowedLinkMap.values());
+  spec.completeness.truncationNotes = Array.from(truncationNoteSet);
   spec.completeness.missingParts = Array.from(missingSet);
   spec.completeness.status =
     spec.completeness.missingParts.length === 0 &&
