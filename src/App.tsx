@@ -329,45 +329,60 @@ function StructuredSliceView({
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
         <Text style={{ fontSize: '0.82rem', color: 'var(--sap-muted)' }}>
-          Scanned {data.totalCatalogScanned} live entries from api.sap.com for "{data.query}".
+          Scanned {data.totalCatalogScanned} live entries from api.sap.com for "{data.query}" ({data.resultCount} matches).
         </Text>
-        <table className="slice-table">
-          <thead>
-            <tr>
-              <th>API Name &amp; Title</th>
-              <th>Type</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.results.map((item: any) => (
-              <tr key={item.name}>
-                <td>
-                  <strong>{item.title || item.name}</strong>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--sap-muted)' }}>
-                    <code>{item.name}</code> {item.version ? `v${item.version}` : ''}
-                  </div>
-                  {item.shortText && (
-                    <div style={{ fontSize: '0.76rem', marginTop: '0.2rem' }}>{item.shortText}</div>
-                  )}
-                </td>
-                <td>
-                  <Tag design="Information" hideStateIcon size="S">
-                    {item.serviceCode || 'API'}
-                  </Tag>
-                </td>
-                <td>
-                  <Button
-                    design="Transparent"
-                    onClick={() => onRunQuickTool('get_sap_api_details', { apiName: item.name })}
-                  >
-                    Outline
-                  </Button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        {data.results.length === 0 ? (
+          <MessageStrip design="Information" hideCloseButton>
+            No matching SAP APIs found for "{data.query}".
+          </MessageStrip>
+        ) : (
+          <div className="slice-table-wrap">
+            <table className="slice-table">
+              <thead>
+                <tr>
+                  <th>API Name &amp; Title</th>
+                  <th>Type</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.results.map((item: any) => (
+                  <tr key={item.name}>
+                    <td>
+                      <strong>{item.title || item.name}</strong>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--sap-muted)' }}>
+                        <code>{item.name}</code> {item.version ? `v${item.version}` : ''}
+                      </div>
+                      {item.shortText && (
+                        <div style={{ fontSize: '0.76rem', marginTop: '0.2rem' }}>{item.shortText}</div>
+                      )}
+                      {item.officialUrl && (
+                        <div style={{ marginTop: '0.2rem' }}>
+                          <a href={item.officialUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.74rem' }}>
+                            Open on api.sap.com
+                          </a>
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <Tag design="Information" hideStateIcon size="S">
+                        {item.serviceCode || 'API'}
+                      </Tag>
+                    </td>
+                    <td>
+                      <Button
+                        design="Transparent"
+                        onClick={() => onRunQuickTool('get_sap_api_details', { apiName: item.name })}
+                      >
+                        Outline
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     );
   }
@@ -378,8 +393,37 @@ function StructuredSliceView({
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
         <Card header={<CardHeader titleText={data.title} subtitleText={`${data.name} • ${data.serviceCode} v${data.version}`} />}>
-          <div style={{ padding: '0.75rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+          <div style={{ padding: '0.75rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
             <Text>{data.description || data.shortText}</Text>
+            {data.rawSpecAccessNote && (
+              <MessageStrip design="Information" hideCloseButton>
+                {String(data.rawSpecAccessNote)}
+              </MessageStrip>
+            )}
+            {data.officialUrls && (
+              <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                {data.officialUrls.openApiSpec && (
+                  <Button
+                    design="Transparent"
+                    onClick={() =>
+                      onRunQuickTool('outline_sap_spec', { url: data.officialUrls.openApiSpec, specFormat: 'openapi' })
+                    }
+                  >
+                    Outline OpenAPI
+                  </Button>
+                )}
+                {data.officialUrls.edmxMetadata && (
+                  <Button
+                    design="Transparent"
+                    onClick={() =>
+                      onRunQuickTool('outline_sap_spec', { url: data.officialUrls.edmxMetadata, specFormat: 'edmx' })
+                    }
+                  >
+                    Outline EDMX
+                  </Button>
+                )}
+              </div>
+            )}
             {Array.isArray(data.servers) && data.servers.length > 0 && (
               <div>
                 <strong style={{ fontSize: '0.8rem' }}>Servers:</strong>
@@ -427,114 +471,406 @@ function StructuredSliceView({
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
         <Text style={{ fontSize: '0.82rem', color: 'var(--sap-muted)' }}>
-          {data.entitySetCount} EntitySets • {data.entityTypeCount} EntityTypes • {data.complexTypeCount} ComplexTypes
+          {data.entitySetCount} EntitySets • {data.entityTypeCount} EntityTypes • {data.complexTypeCount} ComplexTypes •{' '}
+          {data.actionOrFunctionCount || 0} Actions/Functions
         </Text>
-        <table className="slice-table">
-          <thead>
-            <tr>
-              <th>EntityType</th>
-              <th>Keys</th>
-              <th>Props / Navs</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(data.entityTypes || []).map((et: any) => (
-              <tr key={et.fullName}>
-                <td>
-                  <strong>{et.name}</strong>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--sap-muted)' }}>{et.namespace}</div>
-                </td>
-                <td>
-                  <code>{(et.keys || []).join(', ') || '—'}</code>
-                </td>
-                <td>
-                  {et.propertyCount} / {et.navigationPropertyCount}
-                </td>
-                <td>
+
+        {Array.isArray(data.entityTypes) && data.entityTypes.length > 0 && (
+          <div className="slice-table-wrap">
+            <table className="slice-table">
+              <thead>
+                <tr>
+                  <th>EntityType</th>
+                  <th>Keys</th>
+                  <th>Props / Navs</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.entityTypes.map((et: any) => (
+                  <tr key={et.fullName || et.name}>
+                    <td>
+                      <strong>{et.name}</strong>
+                      {et.label && <div style={{ fontSize: '0.75rem' }}>{et.label}</div>}
+                      <div style={{ fontSize: '0.74rem', color: 'var(--sap-muted)' }}>{et.namespace || et.fullName}</div>
+                    </td>
+                    <td>
+                      <code>{(et.keys || []).join(', ') || '—'}</code>
+                    </td>
+                    <td>
+                      {et.propertyCount} / {et.navigationPropertyCount}
+                    </td>
+                    <td>
+                      <Button
+                        design="Transparent"
+                        onClick={() =>
+                          onRunQuickTool('slice_edmx_entity', {
+                            url: data.sourceUrl,
+                            entityName: et.name
+                          })
+                        }
+                      >
+                        Slice
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {Array.isArray(data.entitySets) && data.entitySets.length > 0 && (
+          <Panel headerText={`EntitySets (${data.entitySets.length}${data.entitySetCount > data.entitySets.length ? ` of ${data.entitySetCount}` : ''})`} collapsed>
+            <div className="slice-table-wrap">
+              <table className="slice-table">
+                <thead>
+                  <tr>
+                    <th>EntitySet</th>
+                    <th>EntityType</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.entitySets.map((es: any) => (
+                    <tr key={es.name}>
+                      <td>
+                        <code>{es.name}</code>
+                        {es.label && <div style={{ fontSize: '0.74rem', color: 'var(--sap-muted)' }}>{es.label}</div>}
+                      </td>
+                      <td>
+                        <code style={{ fontSize: '0.75rem' }}>{es.entityType}</code>
+                      </td>
+                      <td>
+                        <Button
+                          design="Transparent"
+                          onClick={() =>
+                            onRunQuickTool('slice_edmx_entity', {
+                              url: data.sourceUrl,
+                              entityName: es.name
+                            })
+                          }
+                        >
+                          Slice
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
+        )}
+
+        {Array.isArray(data.complexTypes) && data.complexTypes.length > 0 && (
+          <Panel headerText={`ComplexTypes (${data.complexTypes.length})`} collapsed>
+            <div className="citations-strip">
+              {data.complexTypes.map((ct: any) => (
+                <Button
+                  key={ct.name}
+                  design="Transparent"
+                  onClick={() =>
+                    onRunQuickTool('slice_edmx_entity', {
+                      url: data.sourceUrl,
+                      entityName: ct.name
+                    })
+                  }
+                >
+                  {ct.name} ({ct.propertyCount})
+                </Button>
+              ))}
+            </div>
+          </Panel>
+        )}
+
+        {Array.isArray(data.actionsAndFunctions) && data.actionsAndFunctions.length > 0 && (
+          <Panel headerText={`Actions & Functions (${data.actionsAndFunctions.length})`} collapsed>
+            <div className="slice-table-wrap">
+              <table className="slice-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Kind</th>
+                    <th>Return Type</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.actionsAndFunctions.map((af: any) => (
+                    <tr key={`${af.kind}-${af.name}`}>
+                      <td>
+                        <code>{af.name}</code>
+                      </td>
+                      <td>{af.httpMethod ? `${af.kind} (${af.httpMethod})` : af.kind}</td>
+                      <td>
+                        <code style={{ fontSize: '0.75rem' }}>{af.returnType || '—'}</code>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
+        )}
+      </div>
+    );
+  }
+
+  // 4. EDMX Entity / ComplexType / Action / Miss Slice
+  if (data.specType === 'edmx-entity-slice') {
+    if (data.found === false) {
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <MessageStrip design="Critical" hideCloseButton>
+            {String(data.message || `No match found for "${data.requestedEntity || ''}".`)}
+          </MessageStrip>
+          {Array.isArray(data.candidateMatches) && data.candidateMatches.length > 0 && (
+            <Panel headerText={`Available Candidates (${data.candidateMatches.length})`} collapsed={false}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                {data.candidateMatches.map((cand: any) => {
+                  const candName = typeof cand === 'string' ? cand : cand.name;
+                  const candLabel = typeof cand === 'string' ? '' : cand.label ? ` [${cand.label}]` : '';
+                  return (
+                    <Button
+                      key={candName}
+                      design="Transparent"
+                      onClick={() =>
+                        onRunQuickTool('slice_edmx_entity', { url: data.sourceUrl, entityName: candName })
+                      }
+                    >
+                      Slice {candName}
+                      {candLabel}
+                    </Button>
+                  );
+                })}
+              </div>
+            </Panel>
+          )}
+        </div>
+      );
+    }
+
+    const targetObj = data.entityType || data.complexType;
+    if (targetObj) {
+      const props = targetObj.properties || [];
+      const keys: string[] = targetObj.keys || [];
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          {data.fuzzyMatched && (
+            <MessageStrip design="Information" hideCloseButton>
+              {String(data.matchReason || `Matched plain-English query "${data.requestedEntity || ''}".`)}
+            </MessageStrip>
+          )}
+
+          {Array.isArray(data.matchedProperties) && data.matchedProperties.length > 0 && (
+            <div className="citations-strip">
+              <strong style={{ fontSize: '0.78rem', alignSelf: 'center' }}>Query-Matched Fields:</strong>
+              {data.matchedProperties.map((mp: string) => (
+                <Tag key={mp} design="Positive" hideStateIcon size="S">
+                  {mp}
+                </Tag>
+              ))}
+            </div>
+          )}
+
+          <Card
+            header={
+              <CardHeader
+                titleText={`${targetObj.name}${targetObj.label ? ` — ${targetObj.label}` : ''}`}
+                subtitleText={`${targetObj.fullName || targetObj.name}${
+                  data.entitySet?.name ? ` • EntitySet: ${data.entitySet.name}` : ''
+                } • Keys: ${keys.join(', ') || 'None'} • ${props.length} properties`}
+              />
+            }
+          >
+            <div style={{ padding: '0.5rem 0.75rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+              {(targetObj.documentation || targetObj.quickInfo) && (
+                <Text style={{ fontSize: '0.8rem', color: 'var(--sap-muted)' }}>
+                  {targetObj.documentation || targetObj.quickInfo}
+                </Text>
+              )}
+
+              <div className="slice-table-wrap">
+                <table className="slice-table">
+                  <thead>
+                    <tr>
+                      <th>Property</th>
+                      <th>Edm Type</th>
+                      <th>Nullable</th>
+                      <th>SAP Label / Docs</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {props.map((p: any) => (
+                      <tr key={p.name}>
+                        <td>
+                          <code>{p.name}</code>
+                          {keys.includes(p.name) && (
+                            <Tag design="Positive" hideStateIcon size="S" style={{ marginLeft: '0.35rem' }}>
+                              KEY
+                            </Tag>
+                          )}
+                        </td>
+                        <td>
+                          <code>
+                            {p.type}
+                            {p.maxLength ? `(${p.maxLength})` : p.precision ? `(${p.precision}${p.scale ? `,${p.scale}` : ''})` : ''}
+                          </code>
+                        </td>
+                        <td>{p.nullable ? 'Yes' : 'No'}</td>
+                        <td>
+                          <div>{p.label || p.heading || '—'}</div>
+                          {(p.quickInfo || p.documentation) && (
+                            <div style={{ fontSize: '0.74rem', color: 'var(--sap-muted)' }}>
+                              {p.quickInfo || p.documentation}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {Array.isArray(targetObj.navigationProperties) && targetObj.navigationProperties.length > 0 && (
+                <div>
+                  <strong style={{ fontSize: '0.82rem' }}>
+                    Navigation Properties ({targetObj.navigationProperties.length}):
+                  </strong>
+                  <div className="citations-strip">
+                    {targetObj.navigationProperties.map((nav: any) => (
+                      <Tag key={nav.name} design="Information" hideStateIcon size="S">
+                        {nav.name}
+                        {nav.label ? ` (${nav.label})` : ''}
+                      </Tag>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </Card>
+
+          {data.secondaryMatch?.compactSchema && (
+            <Panel
+              headerText={`Runner-Up Semantic Match: ${data.secondaryMatch.compactSchema.name} (Score ${data.secondaryMatch.score})`}
+              collapsed
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+                  <Text style={{ fontSize: '0.8rem' }}>
+                    {(data.secondaryMatch.matchedProperties || []).join(', ')}
+                  </Text>
                   <Button
                     design="Transparent"
                     onClick={() =>
                       onRunQuickTool('slice_edmx_entity', {
                         url: data.sourceUrl,
-                        entityName: et.name
+                        entityName: data.secondaryMatch.compactSchema.name
                       })
                     }
                   >
-                    Slice
+                    Inspect Full Entity
                   </Button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    );
-  }
-
-  // 4. EDMX Entity Slice
-  if (data.specType === 'edmx-entity-slice' && data.entityType) {
-    const et = data.entityType;
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-        <Card
-          header={
-            <CardHeader
-              titleText={et.name}
-              subtitleText={`${et.fullName} • Keys: ${(et.keys || []).join(', ') || 'None'}`}
-            />
-          }
-        >
-          <div style={{ padding: '0.5rem 0.75rem' }}>
-            <table className="slice-table">
-              <thead>
-                <tr>
-                  <th>Property</th>
-                  <th>Edm Type</th>
-                  <th>Nullable</th>
-                  <th>SAP Label</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(et.properties || []).map((p: any) => (
-                  <tr key={p.name}>
-                    <td>
-                      <code>{p.name}</code>
-                      {(et.keys || []).includes(p.name) && (
-                        <Tag design="Positive" hideStateIcon size="S" style={{ marginLeft: '0.35rem' }}>
-                          KEY
-                        </Tag>
-                      )}
-                    </td>
-                    <td>
-                      <code>
-                        {p.type}
-                        {p.maxLength ? `(${p.maxLength})` : ''}
-                      </code>
-                    </td>
-                    <td>{p.nullable ? 'Yes' : 'No'}</td>
-                    <td>{p.label || '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-
-            {Array.isArray(et.navigationProperties) && et.navigationProperties.length > 0 && (
-              <div style={{ marginTop: '0.75rem' }}>
-                <strong style={{ fontSize: '0.82rem' }}>Navigation Properties:</strong>
-                <div className="citations-strip">
-                  {et.navigationProperties.map((nav: any) => (
-                    <Tag key={nav.name} design="Information" hideStateIcon size="S">
-                      {nav.name}
-                    </Tag>
-                  ))}
                 </div>
+                <pre className="json-viewer">
+                  {JSON.stringify(data.secondaryMatch.compactSchema, null, 2)}
+                </pre>
+              </div>
+            </Panel>
+          )}
+
+          {Array.isArray(data.referencedComplexTypes) && data.referencedComplexTypes.length > 0 && (
+            <Panel headerText={`Referenced ComplexTypes (${data.referencedComplexTypes.length})`} collapsed>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                {data.referencedComplexTypes.map((ct: any) => (
+                  <div key={ct.name}>
+                    <strong style={{ fontSize: '0.82rem' }}>{ct.name}</strong>
+                    <div className="slice-table-wrap" style={{ marginTop: '0.25rem' }}>
+                      <table className="slice-table">
+                        <thead>
+                          <tr>
+                            <th>Property</th>
+                            <th>Type</th>
+                            <th>SAP Label</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(ct.properties || []).map((cp: any) => (
+                            <tr key={cp.name}>
+                              <td>
+                                <code>{cp.name}</code>
+                              </td>
+                              <td>
+                                <code>{cp.type}</code>
+                              </td>
+                              <td>{cp.label || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          )}
+
+          {Array.isArray(data.candidateMatches) && data.candidateMatches.length > 1 && (
+            <Panel headerText={`Other Ranked Candidate Entities (${data.candidateMatches.length})`} collapsed>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                {data.candidateMatches.map((cand: any) => (
+                  <Button
+                    key={`${cand.kind}-${cand.name}`}
+                    design="Transparent"
+                    onClick={() =>
+                      onRunQuickTool('slice_edmx_entity', { url: data.sourceUrl, entityName: cand.name })
+                    }
+                  >
+                    {cand.name} ({cand.score})
+                  </Button>
+                ))}
+              </div>
+            </Panel>
+          )}
+        </div>
+      );
+    }
+
+    if (data.actionOrFunction) {
+      const af = data.actionOrFunction;
+      return (
+        <Card header={<CardHeader titleText={af.name} subtitleText={`${af.kind}${af.httpMethod ? ` • ${af.httpMethod}` : ''}`} />}>
+          <div style={{ padding: '0.75rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+            <Text>Return Type: {af.returnType || 'Void'}</Text>
+            {Array.isArray(af.parameters) && af.parameters.length > 0 && (
+              <div className="slice-table-wrap">
+                <table className="slice-table">
+                  <thead>
+                    <tr>
+                      <th>Parameter</th>
+                      <th>Type</th>
+                      <th>Mode / Nullable</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {af.parameters.map((pm: any) => (
+                      <tr key={pm.name}>
+                        <td>
+                          <code>{pm.name}</code>
+                        </td>
+                        <td>
+                          <code>{pm.type}</code>
+                        </td>
+                        <td>{pm.mode || (pm.nullable === false ? 'Required' : 'Optional')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         </Card>
-      </div>
-    );
+      );
+    }
   }
 
   // 5. OpenAPI Outline
@@ -544,45 +880,238 @@ function StructuredSliceView({
         <Text style={{ fontSize: '0.82rem', color: 'var(--sap-muted)' }}>
           {data.info?.title} (OpenAPI {data.openApiVersion}) • {data.endpointCount} endpoints • {data.schemaCount} schemas
         </Text>
-        <table className="slice-table">
-          <thead>
-            <tr>
-              <th>Method</th>
-              <th>Path</th>
-              <th>Summary</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(data.endpoints || []).map((ep: any, idx: number) => (
-              <tr key={`${ep.method}-${ep.path}-${idx}`}>
-                <td>
-                  <Tag design="Information" hideStateIcon size="S">
-                    {ep.method}
-                  </Tag>
-                </td>
-                <td>
-                  <code>{ep.path}</code>
-                </td>
-                <td>{ep.summary || '—'}</td>
-                <td>
-                  <Button
-                    design="Transparent"
-                    onClick={() =>
-                      onRunQuickTool('slice_openapi_endpoint', {
-                        url: data.sourceUrl,
-                        path: ep.path,
-                        method: ep.method
-                      })
-                    }
-                  >
-                    Slice
-                  </Button>
-                </td>
+        <div className="slice-table-wrap">
+          <table className="slice-table">
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>Path</th>
+                <th>Summary</th>
+                <th>Action</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {(data.endpoints || []).map((ep: any, idx: number) => (
+                <tr key={`${ep.method}-${ep.path}-${idx}`}>
+                  <td>
+                    <Tag design="Information" hideStateIcon size="S">
+                      {ep.method}
+                    </Tag>
+                  </td>
+                  <td>
+                    <code>{ep.path}</code>
+                  </td>
+                  <td>{ep.summary || '—'}</td>
+                  <td>
+                    <Button
+                      design="Transparent"
+                      onClick={() =>
+                        onRunQuickTool('slice_openapi_endpoint', {
+                          url: data.sourceUrl,
+                          path: ep.path,
+                          method: ep.method
+                        })
+                      }
+                    >
+                      Slice
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {Array.isArray(data.schemaNames) && data.schemaNames.length > 0 && (
+          <Panel headerText={`Schemas (${data.schemaNames.length}${data.schemasTruncated ? ` of ${data.schemaCount}` : ''})`} collapsed>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+              {data.schemaNames.map((name: string) => (
+                <Button
+                  key={name}
+                  design="Transparent"
+                  onClick={() =>
+                    onRunQuickTool('slice_openapi_schema', { url: data.sourceUrl, schemaName: name })
+                  }
+                >
+                  {name}
+                </Button>
+              ))}
+            </div>
+          </Panel>
+        )}
+      </div>
+    );
+  }
+
+  // 5b. OpenAPI Endpoint Slice
+  if (data.specType === 'openapi-endpoint-slice') {
+    if (data.found === false) {
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <MessageStrip design="Critical" hideCloseButton>
+            {String(data.message || `Endpoint "${data.requestedPath || ''}" not found.`)}
+          </MessageStrip>
+          {Array.isArray(data.candidatePaths) && data.candidatePaths.length > 0 && (
+            <Panel headerText={`Candidate Endpoints (${data.candidatePaths.length})`} collapsed={false}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                {data.candidatePaths.map((cand: any, idx: number) => {
+                  const candPath = typeof cand === 'string' ? cand : cand.path;
+                  const candMethod = typeof cand === 'string' ? data.requestedMethod || 'GET' : cand.method;
+                  return (
+                    <Button
+                      key={`${candMethod}-${candPath}-${idx}`}
+                      design="Transparent"
+                      onClick={() =>
+                        onRunQuickTool('slice_openapi_endpoint', {
+                          url: data.sourceUrl,
+                          path: candPath,
+                          method: candMethod
+                        })
+                      }
+                    >
+                      {candMethod} {candPath}
+                    </Button>
+                  );
+                })}
+              </div>
+            </Panel>
+          )}
+        </div>
+      );
+    }
+
+    const op = data.operation || {};
+    const params = [...(op.pathParameters || []), ...(op.parameters || [])];
+    const responseEntries = Object.entries(op.responses || {});
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+        {data.fuzzyMatched && (
+          <MessageStrip design="Information" hideCloseButton>
+            {String(data.matchReason || `Matched endpoint semantically for "${data.requestedPath || ''}".`)}
+          </MessageStrip>
+        )}
+
+        <Card
+          header={
+            <CardHeader
+              titleText={`${data.method} ${data.path}`}
+              subtitleText={`${data.apiTitle || 'OpenAPI'} ${data.apiVersion ? `v${data.apiVersion}` : ''}${
+                op.operationId ? ` • ${op.operationId}` : ''
+              }`}
+            />
+          }
+        >
+          <div style={{ padding: '0.75rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+            {(op.summary || op.description) && <Text>{op.summary || op.description}</Text>}
+
+            {params.length > 0 && (
+              <div>
+                <strong style={{ fontSize: '0.82rem' }}>Parameters ({params.length}):</strong>
+                <div className="slice-table-wrap" style={{ marginTop: '0.35rem' }}>
+                  <table className="slice-table">
+                    <thead>
+                      <tr>
+                        <th>Name</th>
+                        <th>In</th>
+                        <th>Required</th>
+                        <th>Type</th>
+                        <th>Description</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {params.map((p: any, idx: number) => (
+                        <tr key={`${p.name}-${idx}`}>
+                          <td>
+                            <code>{p.name}</code>
+                          </td>
+                          <td>{p.in || 'query'}</td>
+                          <td>{p.required ? 'Yes' : 'No'}</td>
+                          <td>
+                            <code>{p.schema?.type || p.type || 'string'}</code>
+                          </td>
+                          <td>{p.description || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {responseEntries.length > 0 && (
+              <div>
+                <strong style={{ fontSize: '0.82rem' }}>Responses:</strong>
+                <div className="citations-strip" style={{ marginTop: '0.25rem' }}>
+                  {responseEntries.map(([code, resp]: [string, any]) => (
+                    <Tag key={code} design={code.startsWith('2') ? 'Positive' : 'Neutral'} hideStateIcon size="S">
+                      {code}: {resp?.description ? String(resp.description).slice(0, 60) : 'Response'}
+                    </Tag>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {op.requestBody && (
+              <Panel headerText="Request Body" collapsed>
+                <pre className="json-viewer">{JSON.stringify(op.requestBody, null, 2)}</pre>
+              </Panel>
+            )}
+
+            {data.resolvedSchemas && Object.keys(data.resolvedSchemas).length > 0 && (
+              <Panel headerText={`Resolved $ref Schemas (${Object.keys(data.resolvedSchemas).length})`} collapsed={false}>
+                <pre className="json-viewer">{JSON.stringify(data.resolvedSchemas, null, 2)}</pre>
+              </Panel>
+            )}
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  // 5c. OpenAPI Schema Slice
+  if (data.specType === 'openapi-schema-slice' && data.found) {
+    const schemaProps = Object.entries(data.schema?.properties || {});
+    const reqSet = new Set<string>(Array.isArray(data.schema?.required) ? data.schema.required : []);
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+        <Card header={<CardHeader titleText={data.schemaName} subtitleText={`OpenAPI Schema • ${schemaProps.length} properties`} />}>
+          <div style={{ padding: '0.75rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+            {data.schema?.description && <Text>{data.schema.description}</Text>}
+            {schemaProps.length > 0 ? (
+              <div className="slice-table-wrap">
+                <table className="slice-table">
+                  <thead>
+                    <tr>
+                      <th>Property</th>
+                      <th>Type / Format</th>
+                      <th>Required</th>
+                      <th>Description</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {schemaProps.map(([propName, propDef]: [string, any]) => (
+                      <tr key={propName}>
+                        <td>
+                          <code>{propName}</code>
+                        </td>
+                        <td>
+                          <code>
+                            {propDef?.type || 'object'}
+                            {propDef?.format ? ` (${propDef.format})` : ''}
+                            {propDef?.maxLength ? `[${propDef.maxLength}]` : ''}
+                          </code>
+                        </td>
+                        <td>{reqSet.has(propName) ? 'Yes' : 'No'}</td>
+                        <td>{propDef?.description || propDef?.title || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <pre className="json-viewer">{JSON.stringify(data.schema || {}, null, 2)}</pre>
+            )}
+          </div>
+        </Card>
       </div>
     );
   }
@@ -591,33 +1120,47 @@ function StructuredSliceView({
   if (trace.toolName === 'search_sap_help' && Array.isArray(data.results)) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-        {data.results.map((item: any) => (
-          <Card
-            key={item.url}
-            header={<CardHeader titleText={item.title} subtitleText={`${item.product || 'SAP'} • ${item.version || ''}`} />}
-          >
-            <div style={{ padding: '0.65rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-              <Text style={{ fontSize: '0.82rem' }}>{item.description || item.snippet}</Text>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                <a href={item.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.78rem' }}>
-                  Open on help.sap.com
-                </a>
-                <Button
-                  design="Emphasized"
-                  onClick={() => onRunQuickTool('read_sap_help_page', { url: item.url, depth: 2, maxChars: 3000 })}
-                >
-                  Slice Page
-                </Button>
+        {data.results.length === 0 ? (
+          <MessageStrip design="Information" hideCloseButton>
+            No Help Portal topics matched "{data.query}".
+          </MessageStrip>
+        ) : (
+          data.results.map((item: any) => (
+            <Card
+              key={item.url}
+              header={<CardHeader titleText={item.title} subtitleText={`${item.product || 'SAP'} • ${item.version || ''}`} />}
+            >
+              <div style={{ padding: '0.65rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                <Text style={{ fontSize: '0.82rem' }}>{item.description || item.snippet}</Text>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <a href={item.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.78rem' }}>
+                    Open on help.sap.com
+                  </a>
+                  <Button
+                    design="Emphasized"
+                    onClick={() => onRunQuickTool('read_sap_help_page', { url: item.url, depth: 2, maxChars: 3000 })}
+                  >
+                    Slice Page
+                  </Button>
+                </div>
               </div>
-            </div>
-          </Card>
-        ))}
+            </Card>
+          ))
+        )}
       </div>
     );
   }
 
   // 7. Help Portal Page Slice
   if (data.specType === 'help-portal-slice') {
+    if (data.isSpaShell) {
+      return (
+        <MessageStrip design="Information" hideCloseButton>
+          {String(data.message || 'Client-rendered Help Portal shell. Use Search Help to resolve a /docs/... URL.')}
+        </MessageStrip>
+      );
+    }
+
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
         {Array.isArray(data.traversedPages) && data.traversedPages.length > 0 && (
@@ -657,6 +1200,55 @@ function StructuredSliceView({
           ))}
         </div>
         <MarkdownView content={String(data.content || '')} />
+
+        {Array.isArray(data.tables) && data.tables.length > 0 && (
+          <Panel headerText={`Extracted Tables (${data.tables.length})`} collapsed={false}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+              {data.tables.map((tbl: any, tIdx: number) => (
+                <div key={`help-tbl-${tIdx}`}>
+                  {tbl.pageTitle && (
+                    <Text style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: '0.25rem', display: 'block' }}>
+                      {tbl.pageTitle}
+                    </Text>
+                  )}
+                  <div className="slice-table-wrap">
+                    <table className="slice-table">
+                      <thead>
+                        <tr>
+                          {(tbl.headers || []).map((h: string, hIdx: number) => (
+                            <th key={`hth-${hIdx}`}>{h}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(tbl.rows || []).map((row: string[], rIdx: number) => (
+                          <tr key={`htr-${rIdx}`}>
+                            {row.map((cell: string, cIdx: number) => (
+                              <td key={`htd-${cIdx}`}>{cell}</td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Panel>
+        )}
+
+        {Array.isArray(data.codeBlocks) && data.codeBlocks.length > 0 && (
+          <Panel headerText={`Extracted Code & Payload Blocks (${data.codeBlocks.length})`} collapsed={false}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {data.codeBlocks.map((cb: string, cIdx: number) => (
+                <pre key={`cb-${cIdx}`} className="json-viewer">
+                  {cb}
+                </pre>
+              ))}
+            </div>
+          </Panel>
+        )}
+
         {Array.isArray(data.childLinks) && data.childLinks.length > 0 && (
           <Panel headerText={`Nested Child Links (${data.childLinks.length})`} collapsed>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
@@ -957,11 +1549,19 @@ export default function App() {
                           <div
                             key={t.id}
                             className={`trace-item ${isSelected ? 'trace-item-active' : ''}`}
-                            onClick={() => setActiveSlice(t)}
+                            onClick={() => {
+                              setActiveSlice(t);
+                              if (msg.codingSpec) setActiveCodingSpec(msg.codingSpec);
+                              if (msg.wirepackContract) setActiveWirepackContract(msg.wirepackContract);
+                            }}
                             role="button"
                             tabIndex={0}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') setActiveSlice(t);
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                setActiveSlice(t);
+                                if (msg.codingSpec) setActiveCodingSpec(msg.codingSpec);
+                                if (msg.wirepackContract) setActiveWirepackContract(msg.wirepackContract);
+                              }
                             }}
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
@@ -1109,26 +1709,28 @@ export default function App() {
             </Button>
           </div>
 
-          <div className="fiori-scroll-body">
+          <div className="fiori-inspector-body">
             {directLoading && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', padding: '0.5rem 0.25rem' }}>
                 <BusyIndicator active size="M" />
                 <Text>Fetching and slicing live SAP payload...</Text>
               </div>
             )}
 
             {!activeSlice && !activeCodingSpec && !activeWirepackContract && !directLoading && (
-              <IllustratedMessage
-                name="NoData"
-                titleText="No Live Spec Slice Selected"
-                subtitleText="Run a chat prompt or use the direct explorer buttons above (Search APIs, Search Help, or Outline Catalog EDMX) to inspect a live sliced payload."
-              />
+              <div className="fiori-scroll-body">
+                <IllustratedMessage
+                  name="NoData"
+                  titleText="No Live Spec Slice Selected"
+                  subtitleText="Run a chat prompt or use the direct explorer buttons above (Search APIs, Search Help, or Outline Catalog EDMX) to inspect a live sliced payload."
+                />
+              </div>
             )}
 
             {(activeSlice || activeCodingSpec || activeWirepackContract) && (
-              <TabContainer>
+              <TabContainer className="inspector-tabs">
                 <Tab text="Structured View" selected>
-                  <div style={{ paddingTop: '0.5rem' }}>
+                  <div className="tab-panel-scroll">
                     {activeSlice ? (
                       <StructuredSliceView trace={activeSlice} onRunQuickTool={runQuickTool} />
                     ) : (
@@ -1137,7 +1739,7 @@ export default function App() {
                   </div>
                 </Tab>
                 <Tab text="Coding Spec (JSON)">
-                  <div style={{ paddingTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  <div className="tab-panel-scroll">
                     {activeCodingSpec ? (
                       <>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
@@ -1184,12 +1786,12 @@ export default function App() {
                   </div>
                 </Tab>
                 <Tab text="Raw JSON Slice">
-                  <div style={{ paddingTop: '0.5rem' }}>
+                  <div className="tab-panel-scroll">
                     <pre className="json-viewer">{JSON.stringify(activeSlice?.sliceData || {}, null, 2)}</pre>
                   </div>
                 </Tab>
                 <Tab text="wirepack Contract">
-                  <div style={{ paddingTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  <div className="tab-panel-scroll">
                     {activeWirepackContract ? (
                       <>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
