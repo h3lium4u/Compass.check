@@ -246,8 +246,44 @@ function safeJsonParse(raw) {
   }
 }
 
+/**
+ * Normalizes whitespace around underscores in SAP technical identifiers
+ * (e.g. "BADI_ ICL_ITEM" -> "BADI_ICL_ITEM", "BADI_ ICL _ CALC _BENSPLIT_AMOUNT" -> "BADI_ICL_CALC_BENSPLIT_AMOUNT").
+ */
+export function normalizeSapIdentifiers(text) {
+  return String(text || '')
+    .replace(
+      /\b((?:OP_API|API|BADI|BAPI|SAP_COM|CL|IF|CE)(?:\s*_\s*[A-Za-z0-9][A-Za-z0-9_]*)+)\b/g,
+      (match) => match.replace(/\s*_\s*/g, '_')
+    )
+    .replace(
+      /\b(A(?:\s*_\s*[A-Z0-9][A-Za-z0-9_]*)+)\b/g,
+      (match) => match.replace(/\s*_\s*/g, '_')
+    );
+}
+
+/**
+ * Slices text up to maxLen without breaking mid-word or mid-identifier.
+ */
+export function sliceAtWordBoundary(text, maxLen) {
+  const str = String(text || '');
+  if (str.length <= maxLen) return { text: str, truncated: false };
+  let cut = maxLen;
+  if (cut > 0 && /[A-Za-z0-9_/-]/.test(str[cut - 1]) && /[A-Za-z0-9_/-]/.test(str[cut])) {
+    const windowStart = Math.max(0, cut - 100);
+    const sliceWindow = str.slice(windowStart, cut);
+    const lastBreak = Math.max(sliceWindow.lastIndexOf('\n'), sliceWindow.lastIndexOf(' '), sliceWindow.lastIndexOf('\t'));
+    if (lastBreak > 0) {
+      cut = windowStart + lastBreak;
+    }
+  }
+  return { text: str.slice(0, cut).trimEnd(), truncated: true };
+}
+
 function stripHtmlTags(input) {
-  return String(input || '')
+  const raw = String(input || '')
+    .replace(/<wbr\b[^>]*>/gi, '')
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
@@ -258,6 +294,7 @@ function stripHtmlTags(input) {
     .replace(/&hellip;/gi, '...')
     .replace(/\s+/g, ' ')
     .trim();
+  return normalizeSapIdentifiers(raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -2262,7 +2299,71 @@ function htmlToCleanMarkdown(html, baseUrl = 'https://help.sap.com/') {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  return md;
+  return normalizeSapIdentifiers(md);
+}
+
+/**
+ * Cleans an extracted Help table and ranks/filters matching rows BEFORE applying maxRows truncation
+ * when queryText is provided. Preserves all rows when totalRows <= maxRows.
+ */
+export function rankAndSliceHelpTable(table, queryText = '', maxRows = 40) {
+  const cleanCell = (val) => normalizeSapIdentifiers(String(val ?? '').replace(/\s+/g, ' ').trim());
+  const headers = (table?.headers || []).map(cleanCell);
+  const rawRows = (table?.rows || []).map((row) => (Array.isArray(row) ? row.map(cleanCell) : [cleanCell(row)]));
+  const totalRows = table?.totalRows ? Math.max(table.totalRows, rawRows.length) : rawRows.length;
+
+  const queryInfo = queryText ? expandSapQueryTerms(queryText) : null;
+  const meaningfulTokens = queryInfo
+    ? queryInfo.originalTokens.filter((t) => t.length >= 2)
+    : [];
+  const hasQuery = Boolean(meaningfulTokens.length > 0 || (queryInfo && queryInfo.expandedTechnicalTerms.length > 0));
+
+  let matchedRowsCount = 0;
+  let orderedRows = rawRows;
+
+  if (hasQuery && rawRows.length > 0) {
+    const scored = rawRows.map((row, idx) => {
+      const rowText = row.join(' ');
+      const rowLower = rowText.toLowerCase();
+      let score = scoreFieldText(rowText, queryInfo, {
+        exactWeight: 60,
+        tokenWeight: 26,
+        synonymWeight: 32,
+        subTokenWeight: 10
+      });
+      for (const tok of meaningfulTokens) {
+        if (rowLower.includes(tok)) score += 12;
+      }
+      if (score > 0) matchedRowsCount += 1;
+      return { row, idx, score };
+    });
+
+    // Only reorder when table exceeds maxRows so small-to-medium tables keep exact SAP document order
+    if (rawRows.length > maxRows && matchedRowsCount > 0) {
+      scored.sort((a, b) => {
+        if ((b.score > 0) !== (a.score > 0)) return b.score > 0 ? 1 : -1;
+        if (b.score !== a.score) return b.score - a.score;
+        return a.idx - b.idx;
+      });
+      orderedRows = scored.map((s) => s.row);
+    }
+  }
+
+  const slicedRows = orderedRows.slice(0, maxRows);
+  const includedRows = slicedRows.length;
+  const rowsTruncated = totalRows > includedRows;
+
+  return {
+    ...(table?.pageTitle ? { pageTitle: table.pageTitle } : {}),
+    ...(table?.sourceUrl ? { sourceUrl: table.sourceUrl } : {}),
+    ...(table?.technicalEntityName ? { technicalEntityName: table.technicalEntityName } : {}),
+    headers,
+    rows: slicedRows,
+    totalRows,
+    includedRows,
+    rowsTruncated,
+    ...(hasQuery ? { matchedRowsCount, filteredByQuery: rawRows.length > maxRows && matchedRowsCount > 0 } : {})
+  };
 }
 
 function extractHelpArtifacts(htmlBody, baseUrl) {
@@ -2273,33 +2374,38 @@ function extractHelpArtifacts(htmlBody, baseUrl) {
   const preRegex = /<pre[^>]*>([\s\S]*?)<\/pre>/gi;
   let preMatch;
   while ((preMatch = preRegex.exec(htmlBody)) !== null && codeBlocks.length < 4) {
-    const text = cleanPreCode(preMatch[1]);
+    const text = normalizeSapIdentifiers(cleanPreCode(preMatch[1]));
     if (text.length >= 10) {
-      codeBlocks.push(text.slice(0, 750));
+      codeBlocks.push(sliceAtWordBoundary(text, 750).text);
     }
   }
 
-  // 2. HTML Tables (e.g., Mandatory/Optional properties or Operations)
+  // 2. HTML Tables (parse all rows without premature 35-row cutoff so ranking runs before truncation)
   const tables = [];
   const tblRegex = /<table[^>]*>([\s\S]*?)<\/table>/gi;
   let tblMatch;
-  while ((tblMatch = tblRegex.exec(htmlBody)) !== null && tables.length < 3) {
+  while ((tblMatch = tblRegex.exec(htmlBody)) !== null && tables.length < 6) {
     const rows = [];
     const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
     let trMatch;
-    while ((trMatch = trRegex.exec(tblMatch[1])) !== null && rows.length < 35) {
+    while ((trMatch = trRegex.exec(tblMatch[1])) !== null && rows.length < 250) {
       const cells = [];
       const cellRegex = /<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi;
       let cMatch;
       while ((cMatch = cellRegex.exec(trMatch[1])) !== null) {
-        cells.push(stripHtmlTags(cMatch[1]).slice(0, 220));
+        const cleaned = stripHtmlTags(cMatch[1]);
+        cells.push(cleaned.length > 260 ? `${sliceAtWordBoundary(cleaned, 255).text}...` : cleaned);
       }
       if (cells.length > 0) rows.push(cells);
     }
     if (rows.length >= 2) {
+      const dataRows = rows.slice(1);
       tables.push({
         headers: rows[0],
-        rows: rows.slice(1)
+        rows: dataRows,
+        totalRows: dataRows.length,
+        includedRows: dataRows.length,
+        rowsTruncated: false
       });
     }
   }
@@ -2642,14 +2748,21 @@ export async function readSapHelpPage(
           allCodeBlocks.push(cb);
         }
       }
+      const tableFilterQuery = `${followQuery || ''} ${sectionQuery || ''}`.trim();
       for (const tbl of page.tables) {
         if (allTables.length < 6) {
-          allTables.push({
-            ...tbl,
-            sourceUrl: page.sourceUrl,
-            pageTitle: page.title,
-            technicalEntityName: page.technicalEntityName || null
-          });
+          allTables.push(
+            rankAndSliceHelpTable(
+              {
+                ...tbl,
+                sourceUrl: page.sourceUrl,
+                pageTitle: page.title,
+                technicalEntityName: page.technicalEntityName || null
+              },
+              tableFilterQuery,
+              40
+            )
+          );
         }
       }
 
@@ -2681,30 +2794,49 @@ export async function readSapHelpPage(
     currentLayer = nextLayer;
   }
 
-  // Allocate budget cleanly across traversed depths
+  // Allocate budget cleanly across traversed depths without breaking words/identifiers
   const perPageBudget = Math.max(700, Math.floor(charBudget / Math.max(traversedPages.length, 1)));
   let anyPageExcerptTruncated = false;
   const combinedParts = traversedPages.map((tp) => {
     const header = `[Depth ${tp.depth}] ${tp.title} (${tp.url})`;
-    const isExcerptClipped = tp.excerpt.length > perPageBudget;
-    if (isExcerptClipped) anyPageExcerptTruncated = true;
-    const body = isExcerptClipped ? `${tp.excerpt.slice(0, perPageBudget)}... [truncated]` : tp.excerpt;
+    const cutRes = sliceAtWordBoundary(tp.excerpt, perPageBudget);
+    if (cutRes.truncated) anyPageExcerptTruncated = true;
+    const body = cutRes.truncated ? `${cutRes.text} ... [section excerpt truncated at word boundary]` : cutRes.text;
     return `${header}\n${body}`;
   });
   const combinedRaw = combinedParts.join('\n\n---\n\n');
-  const budgetTruncated = combinedRaw.length > charBudget;
-  const truncated = budgetTruncated || anyPageExcerptTruncated;
+  const finalCut = sliceAtWordBoundary(combinedRaw, charBudget);
+  const budgetTruncated = finalCut.truncated;
+  const anyTableTruncated = allTables.some((t) => t.rowsTruncated);
+  const truncated = budgetTruncated || anyPageExcerptTruncated || anyTableTruncated;
+
+  const nextOutlineHeadings = (traversedPages[0]?.outline || [])
+    .map((o) => o.heading)
+    .filter((h) => h && h.toLowerCase() !== 'overview')
+    .slice(0, 3);
+  const continuationHint =
+    nextOutlineHeadings.length > 0
+      ? `Pass sectionQuery="${nextOutlineHeadings[0]}" or followQuery="<keyword>" to fetch remaining sections/rows.`
+      : 'Pass sectionQuery="<heading>" or followQuery="<keyword>" to target specific rows or sections.';
+
   const contentSlice = budgetTruncated
-    ? `${combinedRaw.slice(0, charBudget)}\n\n... [Truncated; pass sectionQuery or followQuery to target a specific heading]`
+    ? `${finalCut.text}\n\n... [Truncated cleanly at word boundary (${finalCut.text.length}/${combinedRaw.length} chars). ${continuationHint}]`
     : combinedRaw;
 
   const truncationReasons = [];
-  if (truncated) {
+  if (budgetTruncated || anyPageExcerptTruncated) {
     truncationReasons.push(
       budgetTruncated
-        ? `Combined Help text (${combinedRaw.length} chars) exceeded maxChars budget (${charBudget})`
-        : `Section excerpt clipped at perPageBudget (${perPageBudget} chars)`
+        ? `Combined Help text (${combinedRaw.length} chars) exceeded maxChars budget (${charBudget}). ${continuationHint}`
+        : `Section excerpt clipped cleanly at perPageBudget (${perPageBudget} chars). ${continuationHint}`
     );
+  }
+  for (const tbl of allTables) {
+    if (tbl.rowsTruncated) {
+      truncationReasons.push(
+        `Table on "${tbl.pageTitle || 'Help topic'}" truncated (${tbl.includedRows}/${tbl.totalRows} rows included). ${continuationHint}`
+      );
+    }
   }
   if (remainingLinks.length > 0) {
     truncationReasons.push(
@@ -2713,7 +2845,8 @@ export async function readSapHelpPage(
   }
 
   const truncationDetails = {
-    contentTruncated: truncated,
+    contentTruncated: budgetTruncated || anyPageExcerptTruncated,
+    tablesTruncated: anyTableTruncated,
     charBudget,
     rawContentChars: combinedRaw.length,
     pagesTraversed: traversedPages.length,
@@ -2721,6 +2854,7 @@ export async function readSapHelpPage(
     maxDepth,
     maxChildPages: perHopLimit,
     unfollowedChildLinksCount: remainingLinks.length,
+    suggestedSectionQueries: nextOutlineHeadings,
     reason: truncationReasons.length > 0 ? truncationReasons.join('; ') : null
   };
 

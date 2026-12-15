@@ -12,7 +12,9 @@ import {
   getCacheStats,
   clearSapCache,
   assertOfficialSapUrl,
-  expandSapQueryTerms
+  expandSapQueryTerms,
+  rankAndSliceHelpTable,
+  sliceAtWordBoundary
 } from '../slicer/sapTools.js';
 
 dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) });
@@ -285,7 +287,7 @@ function canonicalizeArgs(value) {
   return value;
 }
 
-function compactToolPayloadForLlm(toolName, payload) {
+export function compactToolPayloadForLlm(toolName, payload, queryHint = '') {
   if (!payload || typeof payload !== 'object') return payload;
 
   if (toolName === 'search_sap_apis' && Array.isArray(payload.results)) {
@@ -431,20 +433,51 @@ function compactToolPayloadForLlm(toolName, payload) {
   }
 
   if (toolName === 'read_sap_help_page' && payload.ok) {
+    const MAX_COMPACT_TABLES = 4;
+    const MAX_COMPACT_TABLE_ROWS = 40;
     const rawContent = payload.content || '';
     const rawTables = payload.tables || [];
     const rawCodeBlocks = payload.codeBlocks || [];
-    const contentClipped = rawContent.length > 1500;
-    const tablesClipped = rawTables.length > 2 || rawTables.some((t) => (t.rows || []).length > 14);
+    const contentCut = sliceAtWordBoundary(rawContent, 1600);
+    const contentClipped = contentCut.truncated;
+
+    const compactedTables = rawTables.slice(0, MAX_COMPACT_TABLES).map((t) => {
+      const ranked = rankAndSliceHelpTable(t, queryHint, MAX_COMPACT_TABLE_ROWS);
+      return {
+        ...ranked,
+        rows: ranked.rows.map((row) =>
+          row.map((cell) => {
+            const c = sliceAtWordBoundary(cell, 115);
+            return c.truncated ? `${c.text}...` : c.text;
+          })
+        )
+      };
+    });
+
+    const tablesClipped = rawTables.length > MAX_COMPACT_TABLES || compactedTables.some((t) => t.rowsTruncated);
     const codeClipped = rawCodeBlocks.length > 2 || rawCodeBlocks.some((cb) => cb.length > 500);
     const upstreamTruncated = Boolean(payload.truncated || payload.truncationDetails?.contentTruncated);
     const isTruncated = upstreamTruncated || contentClipped || tablesClipped || codeClipped;
 
     const reasons = [];
     if (payload.truncationDetails?.reason) reasons.push(payload.truncationDetails.reason);
-    if (contentClipped) reasons.push(`Help excerpt clipped from ${rawContent.length} to 1500 chars for LLM token budget`);
-    if (tablesClipped) reasons.push(`Help HTML tables capped (<=2 tables, <=14 rows each)`);
+    if (contentClipped) reasons.push(`Help excerpt clipped cleanly at word boundary (${contentCut.text.length}/${rawContent.length} chars)`);
+    for (const ct of compactedTables) {
+      if (ct.rowsTruncated) {
+        reasons.push(
+          `Table "${ct.pageTitle || 'Help Table'}" shows ${ct.includedRows}/${ct.totalRows} rows; use followQuery or sectionQuery to narrow results`
+        );
+      }
+    }
+    if (rawTables.length > MAX_COMPACT_TABLES) {
+      reasons.push(`Help HTML tables capped at ${MAX_COMPACT_TABLES} of ${rawTables.length} tables`);
+    }
     if (codeClipped) reasons.push(`Help code blocks capped (<=2 blocks, <=500 chars each)`);
+
+    const outlineHeadings = (payload.outline || [])
+      .map((o) => o?.heading)
+      .filter(Boolean)
+      .slice(0, 10);
 
     return {
       ok: true,
@@ -452,16 +485,14 @@ function compactToolPayloadForLlm(toolName, payload) {
       officialUrl: payload.officialUrl || payload.sourceUrl,
       depthReached: payload.depthReached || 1,
       traversedPages: payload.traversedPages || [],
-      tables: rawTables.slice(0, 2).map((t) => ({
-        pageTitle: t.pageTitle,
-        headers: t.headers,
-        rows: (t.rows || []).slice(0, 14)
-      })),
-      codeBlocks: rawCodeBlocks.slice(0, 2).map((cb) => cb.slice(0, 500)),
+      ...(outlineHeadings.length > 0 ? { outlineHeadings } : {}),
+      tables: compactedTables,
+      codeBlocks: rawCodeBlocks.slice(0, 2).map((cb) => sliceAtWordBoundary(cb, 500).text),
       childLinks: (payload.childLinks || []).slice(0, 5).map((cl) => ({ title: cl.title, url: cl.url })),
-      content: rawContent.slice(0, 1500),
+      content: contentCut.text,
       truncated: isTruncated,
-      ...(isTruncated ? { truncationNote: reasons.join('; ') } : {})
+      ...(isTruncated ? { truncationNote: Array.from(new Set(reasons)).join('; ') } : {}),
+      ...(payload.truncationDetails ? { truncationDetails: payload.truncationDetails } : {})
     };
   }
 
@@ -599,6 +630,14 @@ export function analyzeEvidenceGapsAndFollowUps(
     if (out.truncationNote) truncationNoteSet.add(out.truncationNote);
     else if (out.truncationDetails?.reason) truncationNoteSet.add(out.truncationDetails.reason);
     else if (out.truncated) truncationNoteSet.add(`${item.tool || 'Tool'} output was truncated to stay within budget.`);
+
+    for (const tbl of out.tables || []) {
+      if (tbl?.rowsTruncated) {
+        truncationNoteSet.add(
+          `Table "${tbl.pageTitle || 'Help Table'}" truncated (${tbl.includedRows}/${tbl.totalRows} rows shown); pass sectionQuery or followQuery to narrow rows.`
+        );
+      }
+    }
 
     for (const cl of out.childLinks || []) {
       if (
@@ -745,7 +784,22 @@ async function synthesizeAnswerFromEvidence(
       ...(e.output?.fuzzyMatched ? { fuzzyMatched: true, matchReason: e.output.matchReason } : {}),
       ...(Array.isArray(e.output?.matchedProperties) ? { matchedProperties: e.output.matchedProperties } : {}),
       ...(e.output?.truncated ? { truncated: true, truncationNote: e.output.truncationNote || 'Slice content truncated.' } : {}),
-      excerpt: e.output?.content ? e.output.content.slice(0, 1200) : undefined,
+      ...(Array.isArray(e.output?.outlineHeadings) && e.output.outlineHeadings.length > 0
+        ? { outlineHeadings: e.output.outlineHeadings.slice(0, 8) }
+        : {}),
+      ...(Array.isArray(e.output?.tables) && e.output.tables.length > 0
+        ? {
+            tables: e.output.tables.slice(0, 4).map((t) => ({
+              ...(t.pageTitle ? { pageTitle: t.pageTitle } : {}),
+              headers: t.headers,
+              totalRows: t.totalRows ?? (t.rows || []).length,
+              includedRows: t.includedRows ?? (t.rows || []).length,
+              rowsTruncated: Boolean(t.rowsTruncated),
+              rows: (t.rows || []).map((r) => (Array.isArray(r) ? r.join(' | ') : String(r)))
+            }))
+          }
+        : {}),
+      excerpt: e.output?.content ? sliceAtWordBoundary(e.output.content, 1100).text : undefined,
       compactSchema: e.output?.compactSchema || undefined,
       ...(Array.isArray(e.output?.childLinks) && e.output.childLinks.length > 0
         ? { childLinks: e.output.childLinks.slice(0, 3) }
@@ -773,19 +827,38 @@ async function synthesizeAnswerFromEvidence(
     missingRequestedTargets: gaps.missingRequestedTargets,
     unfollowedChildLinks: gaps.unfollowedChildLinks,
     suggestedFollowUps: gaps.suggestedQueries,
-    codingSpecSummary: compactCodingSpec,
-    highlights: conciseHighlights
+    highlights: conciseHighlights,
+    codingSpecSummary: compactCodingSpec
   };
-  const evidenceJson = JSON.stringify(evidencePayload).slice(0, 5500);
+
+  // Shrink prose excerpts cleanly before ever cutting extracted table rows under the token ceiling
+  const MAX_SYNTH_EVIDENCE_CHARS = 9500;
+  let evidenceJson = JSON.stringify(evidencePayload);
+  if (evidenceJson.length > MAX_SYNTH_EVIDENCE_CHARS) {
+    for (const h of evidencePayload.highlights) {
+      if (h.excerpt) h.excerpt = sliceAtWordBoundary(h.excerpt, 350).text;
+    }
+    evidenceJson = JSON.stringify(evidencePayload);
+  }
+  if (evidenceJson.length > MAX_SYNTH_EVIDENCE_CHARS) {
+    for (const h of evidencePayload.highlights) {
+      if (h.excerpt) delete h.excerpt;
+    }
+    if (evidencePayload.codingSpecSummary?.samplePayloads) {
+      evidencePayload.codingSpecSummary.samplePayloads = evidencePayload.codingSpecSummary.samplePayloads.slice(0, 1);
+    }
+    evidenceJson = JSON.stringify(evidencePayload).slice(0, MAX_SYNTH_EVIDENCE_CHARS);
+  }
+
   const { data, usedModel } = await callGroqSafely(groq, {
     model: SYNTHESIS_MODEL,
     fallbackModels: [TOOL_MODEL, 'llama-3.3-70b-versatile'],
-    maxCompletionTokens: 1500,
+    maxCompletionTokens: 1800,
     messages: [
       {
         role: 'system',
         content:
-          'You are the SAP Official Live Spec Assistant. Synthesize a clear, accurate, well-structured Markdown answer using ONLY the provided live SAP tool outputs and codingSpecSummary. Include: (1) API & base URLs, (2) Auth & required headers (including X-CSRF-Token if applicable), (3) Endpoints / Entity Sets / Keys / Mandatory fields (keep optional fields compact as one inline comma-separated summary of up to 8 examples instead of a 30-row table), (4) Sample payload if present, and (5) Completeness & Truncation Disclosure: NEVER smooth over cut-off sentences, [truncated] markers, or clipped table rows—explicitly note every truncated slice (from truncated: true / truncationNotes / truncationNote) and explicitly state when any requested detail (from missingRequestedTargets, e.g. SAP_COM_* scenario or /to_* navigation property) did not appear in the current slice. End with a "## Suggested Follow-Up Queries" section containing 2-3 concise natural-language chat prompts (based on suggestedFollowUps and unfollowedChildLinks; no raw curl/GET code blocks). Cite exact https://api.sap.com/... and https://help.sap.com/... URLs as normal Markdown links (never use 【...】 brackets). STRICT ZERO-HALLUCINATION RULE: Never invent endpoints, entity set names (do NOT guess unverified names like A_SalesOrderHeader), fields, communication scenarios, or request skeletons.'
+          'You are the SAP Official Live Spec Assistant. Synthesize a clear, accurate, well-structured Markdown answer using ONLY the provided live SAP tool outputs and codingSpecSummary. Include: (1) API & base URLs, (2) Auth & required headers (including X-CSRF-Token if applicable), (3) Endpoints / Entity Sets / Keys / Mandatory fields / Extracted Table Items: when highlights[].tables contains rows (such as BAdIs, BAPIs, IMG entries, or fields), account for ALL rows present in those extracted tables for the queried topic without silently skipping or dropping individual rows (preserve exact technical identifiers like BADI_ICL_*), (4) Sample payload if present, and (5) Completeness & Truncation Disclosure: NEVER smooth over cut-off sentences, [truncated] markers, or clipped tables—explicitly report exact row counts when rowsTruncated: true (includedRows/totalRows) or content cutoffs (from truncated: true / truncationNotes), provide a ready-to-use sectionQuery or followQuery (referencing outlineHeadings when present), and state when any requested detail (from missingRequestedTargets, e.g. SAP_COM_* or /to_*) was absent. End with a "## Suggested Follow-Up Queries" section containing 2-3 concise natural-language chat prompts (based on suggestedFollowUps and unfollowedChildLinks; no raw curl/GET code blocks). Cite exact https://api.sap.com/... and https://help.sap.com/... URLs as normal Markdown links (never use 【...】 brackets). STRICT ZERO-HALLUCINATION RULE: Never invent endpoints, entity set names, BAdIs, fields, communication scenarios, or request skeletons.'
       },
       {
         role: 'user',
@@ -942,6 +1015,9 @@ app.post('/api/chat', async (req, res) => {
   const citationsMap = new Map();
   const slicerOptions = { apiKey: process.env.SAP_API_HUB_KEY || undefined };
 
+  const latestUserQuestion =
+    [...sanitizedMessages].reverse().find((m) => m.role === 'user')?.content || '';
+
   const runSingleTool = async (fnName, parsedArgs, toolCallId) => {
     const callKey = `${fnName}:${JSON.stringify(canonicalizeArgs(parsedArgs))}`;
     if (seenCalls.has(callKey)) {
@@ -997,7 +1073,7 @@ app.post('/api/chat', async (req, res) => {
     };
     toolTrace.push(traceItem);
 
-    const compactForLlm = compactToolPayloadForLlm(fnName, resultPayload);
+    const compactForLlm = compactToolPayloadForLlm(fnName, resultPayload, latestUserQuestion);
     toolEvidence.push({ tool: fnName, args: parsedArgs, output: compactForLlm });
     rawToolEvidence.push({ tool: fnName, args: parsedArgs, output: resultPayload });
 
@@ -1005,8 +1081,6 @@ app.post('/api/chat', async (req, res) => {
   };
 
   try {
-    const latestUserQuestion =
-      [...sanitizedMessages].reverse().find((m) => m.role === 'user')?.content || '';
     const hints = extractSearchHints(latestUserQuestion);
     const qLower = latestUserQuestion.toLowerCase();
 
